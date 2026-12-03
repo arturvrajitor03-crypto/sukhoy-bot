@@ -19,7 +19,7 @@ from telegram.ext import (
 # ==========================================================
 # 🔴 9241841874:AAEzhDrKaYVetMgcyRjq3ywK2YQS0RaRib4
 # ==========================================================
-BOT_TOKEN = "ВСТАВЬ_СЮДА_ТОКЕН_БОТА"9241841874:AAEzhDrKaYVetMgcyRjq3ywK2YQS0RaRib4"
+BOT_TOKEN = "9241841874:AAEzhDrKaYVetMgcyRjq3ywK2YQS0RaRib4"
 
 
 # ==========================================================
