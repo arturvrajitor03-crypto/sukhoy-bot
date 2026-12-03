@@ -1,548 +1,546 @@
-# GOLD SNIPER PRO — Telegram-бот сигналов по золоту M15
-# Все сообщения бота — на русском языке.
-#
-# Установка:
-# pip install python-telegram-bot==21.10 requests pandas
-#
-# В Secrets / переменных окружения добавь BOT_TOKEN со значением
-# токена от @BotFather. Не публикуй токен.
-#
-# Необязательно: SYMBOL и CATEGORY — точный инструмент Bybit.
-# Например, SYMBOL=XAUTUSDT и CATEGORY=spot.
-#
-# Запуск: python main.py
-#
-# Бот только анализирует рынок и отправляет сигналы.
-# Он НЕ открывает сделки и НЕ гарантирует прибыль.
 
-import os
 import time
-import asyncio
-import logging
+import threading
 import requests
 import pandas as pd
+from flask import Flask, jsonify
 
-from telegram import Update
-from telegram.ext import Application, CommandHandler, ContextTypes
+# ==================================================
+# 9241841874:AAEzhDrKaYVetMgcyRjq3ywK2YQS0RaRib4
+# ==================================================
 
-# ---------------- НАСТРОЙКИ ----------------
+BOT_TOKEN = "9241841874:AAEzhDrKaYVetMgcyRjq3ywK2YQS0RaRib4"
 
-ТОКЕН = os.getenv("BOT_TOKEN", "").strip()
-BYBIT = "https://api.bybit.com"
+# ==================================================
+# НАСТРОЙКИ БОТА
+# ==================================================
 
-СИМВОЛ_ПОЛЬЗОВАТЕЛЯ = os.getenv("SYMBOL", "").strip().upper()
-КАТЕГОРИЯ_ПОЛЬЗОВАТЕЛЯ = os.getenv("CATEGORY", "").strip().lower()
+SYMBOL = "XAUTUSDT"
+INTERVAL = "15"
+BYBIT_URL = "https://api.bybit.com"
 
-ИНТЕРВАЛ = "15"              # 15-минутные свечи
-ПРОВЕРКА_СЕКУНД = 20         # как часто проверять, закрылась ли свеча
-МИНИМАЛЬНЫЙ_БАЛЛ = 7         # строгий фильтр сигналов
-ПАУЗА_СВЕЧЕЙ = 3             # минимум 3 свечи между сигналами
-МНОЖИТЕЛЬ_СТОПА = 1.5        # Stop Loss = ATR x 1.5
-ЦЕЛИ_R = (1, 2, 3)           # три цели: 1R, 2R, 3R
+CHECK_SECONDS = 20
+MIN_ADX = 25
+MIN_SCORE = 6
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s"
+TELEGRAM_URL = (
+    f"https://api.telegram.org/bot{BOT_TOKEN}"
 )
-журнал = logging.getLogger("GOLD-SNIPER")
 
-HTTP = requests.Session()
-HTTP.headers.update({"User-Agent": "GoldSniperPro-RU/1.0"})
+app = Flask(__name__)
 
-РЫНОК = None
-ПОДПИСЧИКИ = set()
-БОТ_ВКЛЮЧЕН = True
-ПОСЛЕДНЯЯ_СВЕЧА = None
-ПОСЛЕДНИЙ_СИГНАЛ = None
+chat_ids = set()
+last_candle = None
+last_signal = None
+last_error = "Ошибок пока нет"
 
 
-# ---------------- ПОДКЛЮЧЕНИЕ К BYBIT ----------------
+# ==================================================
+# 2. ВЕБ-СЕРВЕР ДЛЯ RENDER
+# ==================================================
 
-def запрос_bybit(путь, параметры):
-    ответ = HTTP.get(BYBIT + путь, params=параметры, timeout=15)
-    ответ.raise_for_status()
-    данные = ответ.json()
-    if данные.get("retCode") != 0:
-        raise RuntimeError(данные.get("retMsg", "Ошибка Bybit"))
-    return данные.get("result", {})
+@app.route("/")
+def home():
+    return jsonify({
+        "status": "GOLD SNIPER PRO работает",
+        "symbol": SYMBOL,
+        "timeframe": "M15"
+    })
 
 
-def найти_рынок():
-    if СИМВОЛ_ПОЛЬЗОВАТЕЛЯ:
-        категории = (
-            [КАТЕГОРИЯ_ПОЛЬЗОВАТЕЛЯ]
-            if КАТЕГОРИЯ_ПОЛЬЗОВАТЕЛЯ else ["linear", "spot"]
+@app.route("/health")
+def health():
+    return "OK", 200
+
+
+def start_web():
+    port = int(__import__("os").environ.get("PORT", 10000))
+    app.run(host="0.0.0.0", port=port, use_reloader=False)
+
+
+# ==================================================
+# 3. TELEGRAM
+# ==================================================
+
+def send_message(chat_id, message):
+    try:
+        requests.post(
+            TELEGRAM_URL + "/sendMessage",
+            json={
+                "chat_id": chat_id,
+                "text": message
+            },
+            timeout=15
         )
-        варианты = [
-            (категория, СИМВОЛ_ПОЛЬЗОВАТЕЛЯ)
-            for категория in категории if категория
-        ]
-    else:
-        варианты = [
-            ("linear", "XAUUSDT"),
-            ("spot", "XAUUSDT"),
-            ("linear", "XAUTUSDT"),
-            ("spot", "XAUTUSDT"),
-        ]
+    except Exception as e:
+        print("Ошибка Telegram:", e)
 
-    for категория, символ in варианты:
-        результат = запрос_bybit(
-            "/v5/market/instruments-info",
-            {"category": категория, "symbol": символ}
+
+def send_all(message):
+    for chat_id in list(chat_ids):
+        send_message(chat_id, message)
+
+
+def get_updates(offset=None):
+    try:
+        response = requests.get(
+            TELEGRAM_URL + "/getUpdates",
+            params={
+                "offset": offset,
+                "timeout": 10
+            },
+            timeout=20
         )
-        for инструмент in результат.get("list", []):
-            if (
-                инструмент.get("symbol") == символ
-                and инструмент.get("status") == "Trading"
-            ):
-                журнал.warning(
-                    "Выбран инструмент %s (%s). Сверь его с инструментом "
-                    "золота в своём приложении Bybit.",
-                    символ, категория
-                )
-                return категория, символ
+        response.raise_for_status()
+        data = response.json()
 
-    raise RuntimeError(
-        "Инструмент золота не найден. Проверь точное имя в Bybit. "
-        "Задай SYMBOL и CATEGORY в Secrets."
+        if data.get("ok"):
+            return data.get("result", [])
+
+    except Exception as e:
+        print("Ошибка получения сообщений:", e)
+
+    return []
+
+
+# ==================================================
+# 4. ЗАГРУЗКА КОТИРОВОК BYBIT
+# ==================================================
+
+def get_candles():
+    response = requests.get(
+        BYBIT_URL + "/v5/market/kline",
+        params={
+            "category": "spot",
+            "symbol": SYMBOL,
+            "interval": INTERVAL,
+            "limit": 250
+        },
+        timeout=15
     )
 
+    response.raise_for_status()
+    result = response.json()
 
-def получить_свечи(категория, символ, интервал, лимит=300):
-    результат = запрос_bybit(
-        "/v5/market/kline",
-        {
-            "category": категория,
-            "symbol": символ,
-            "interval": интервал,
-            "limit": лимит
-        }
-    )
-    строки = результат.get("list", [])
-    if not строки:
-        raise RuntimeError("Bybit не вернул свечи.")
+    if result.get("retCode") != 0:
+        raise Exception(result.get("retMsg", "Ошибка Bybit"))
+
+    rows = result["result"]["list"]
+
+    if len(rows) < 100:
+        raise Exception("Недостаточно свечей для анализа")
 
     df = pd.DataFrame(
-        строки,
+        rows,
         columns=[
-            "время", "открытие", "максимум", "минимум",
-            "закрытие", "объём", "оборот"
+            "time", "open", "high", "low",
+            "close", "volume", "turnover"
         ]
     )
 
-    for колонка in [
-        "открытие", "максимум", "минимум",
-        "закрытие", "объём", "оборот"
+    for col in [
+        "open", "high", "low", "close", "volume"
     ]:
-        df[колонка] = pd.to_numeric(df[колонка], errors="coerce")
+        df[col] = pd.to_numeric(df[col])
 
-    df["время"] = pd.to_numeric(df["время"], errors="coerce")
-    df = df.dropna()
-    df["время"] = df["время"].astype("int64")
-    df = df.sort_values("время").drop_duplicates("время").reset_index(drop=True)
+    df["time"] = pd.to_numeric(df["time"])
 
-    # Не анализируем незакрытую свечу.
-    сейчас = int(time.time() * 1000)
-    длительность = int(интервал) * 60_000
-    df = df[df["время"] + длительность <= сейчас].copy()
+    df = df.sort_values("time").reset_index(drop=True)
 
-    if len(df) < 220:
-        raise RuntimeError(f"Мало закрытых свечей: {len(df)}")
-    return df.reset_index(drop=True)
+    # Последняя свеча ещё формируется — исключаем её
+    df = df.iloc[:-1].copy()
 
-
-# ---------------- ИНДИКАТОРЫ ----------------
-
-def индикаторы(df):
-    df = df.copy()
-    close = df["закрытие"]
-    high = df["максимум"]
-    low = df["минимум"]
-
-    df["EMA20"] = close.ewm(span=20, adjust=False).mean()
-    df["EMA50"] = close.ewm(span=50, adjust=False).mean()
-    df["EMA200"] = close.ewm(span=200, adjust=False).mean()
-
-    delta = close.diff()
-    gain = delta.clip(lower=0)
-    loss = -delta.clip(upper=0)
-    avg_gain = gain.ewm(alpha=1/14, adjust=False, min_periods=14).mean()
-    avg_loss = loss.ewm(alpha=1/14, adjust=False, min_periods=14).mean()
-    rs = avg_gain / avg_loss.replace(0, float("nan"))
-    df["RSI"] = (100 - 100 / (1 + rs)).fillna(50)
-
-    prev_close = close.shift(1)
-    tr = pd.concat([
-        high - low,
-        (high - prev_close).abs(),
-        (low - prev_close).abs()
-    ], axis=1).max(axis=1)
-    df["ATR"] = tr.ewm(alpha=1/14, adjust=False, min_periods=14).mean()
-
-    up = high.diff()
-    down = -low.diff()
-    plus_dm = up.where((up > down) & (up > 0), 0)
-    minus_dm = down.where((down > up) & (down > 0), 0)
-    atr_safe = df["ATR"].replace(0, float("nan"))
-    plus_di = 100 * plus_dm.ewm(alpha=1/14, adjust=False).mean() / atr_safe
-    minus_di = 100 * minus_dm.ewm(alpha=1/14, adjust=False).mean() / atr_safe
-    dx = 100 * (plus_di - minus_di).abs() / (
-        plus_di + minus_di
-    ).replace(0, float("nan"))
-    df["ADX"] = dx.ewm(alpha=1/14, adjust=False).mean().fillna(0)
-    df["PLUS_DI"] = plus_di.fillna(0)
-    df["MINUS_DI"] = minus_di.fillna(0)
-
-    ema12 = close.ewm(span=12, adjust=False).mean()
-    ema26 = close.ewm(span=26, adjust=False).mean()
-    df["MACD"] = ema12 - ema26
-    df["MACD_SIGNAL"] = df["MACD"].ewm(span=9, adjust=False).mean()
-
-    # VWAP приблизительный: рассчитан по свечным данным Bybit.
-    volume_sum = df["объём"].rolling(96, min_periods=20).sum()
-    turnover_sum = df["оборот"].rolling(96, min_periods=20).sum()
-    df["VWAP"] = turnover_sum / volume_sum.replace(0, float("nan"))
-    df["СРЕДНИЙ_ОБЪЁМ"] = df["объём"].rolling(20).mean()
-    df["ОБЪЁМ_ОТНОСИТЕЛЬНО"] = (
-        df["объём"] / df["СРЕДНИЙ_ОБЪЁМ"].replace(0, float("nan"))
-    )
     return df
 
 
-# ---------------- СВЕЧНЫЕ ФОРМАЦИИ ----------------
+# ==================================================
+# 5. ИНДИКАТОРЫ
+# ==================================================
 
-def свечной_сигнал(row, prev):
-    body = abs(row["закрытие"] - row["открытие"])
-    full_range = max(row["максимум"] - row["минимум"], 1e-12)
-    lower_wick = min(row["открытие"], row["закрытие"]) - row["минимум"]
-    upper_wick = row["максимум"] - max(row["открытие"], row["закрытие"])
+def calculate_indicators(df):
 
-    bullish_engulf = (
-        prev["закрытие"] < prev["открытие"]
-        and row["закрытие"] > row["открытие"]
-        and row["открытие"] <= prev["закрытие"]
-        and row["закрытие"] >= prev["открытие"]
+    close = df["close"]
+    high = df["high"]
+    low = df["low"]
+    volume = df["volume"]
+
+    # EMA
+    df["ema50"] = close.ewm(
+        span=50, adjust=False
+    ).mean()
+
+    df["ema200"] = close.ewm(
+        span=200, adjust=False
+    ).mean()
+
+    # RSI 14
+    delta = close.diff()
+
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+
+    avg_gain = gain.ewm(
+        alpha=1/14, adjust=False
+    ).mean()
+
+    avg_loss = loss.ewm(
+        alpha=1/14, adjust=False
+    ).mean()
+
+    rs = avg_gain / avg_loss.replace(0, 0.000001)
+
+    df["rsi"] = 100 - (100 / (1 + rs))
+
+    # MACD
+    ema12 = close.ewm(
+        span=12, adjust=False
+    ).mean()
+
+    ema26 = close.ewm(
+        span=26, adjust=False
+    ).mean()
+
+    df["macd"] = ema12 - ema26
+
+    df["macd_signal"] = df["macd"].ewm(
+        span=9, adjust=False
+    ).mean()
+
+    df["macd_hist"] = (
+        df["macd"] - df["macd_signal"]
     )
-    bearish_engulf = (
-        prev["закрытие"] > prev["открытие"]
-        and row["закрытие"] < row["открытие"]
-        and row["открытие"] >= prev["закрытие"]
-        and row["закрытие"] <= prev["открытие"]
+
+    # ATR
+    previous_close = close.shift(1)
+
+    tr = pd.concat([
+        high - low,
+        (high - previous_close).abs(),
+        (low - previous_close).abs()
+    ], axis=1).max(axis=1)
+
+    df["atr"] = tr.ewm(
+        alpha=1/14, adjust=False
+    ).mean()
+
+    # ADX
+    up_move = high.diff()
+    down_move = -low.diff()
+
+    plus_dm = up_move.where(
+        (up_move > down_move) & (up_move > 0), 0
     )
-    bullish_pin = (
-        lower_wick >= max(body * 2, full_range * 0.45)
-        and row["закрытие"] > row["открытие"]
+
+    minus_dm = down_move.where(
+        (down_move > up_move) & (down_move > 0), 0
     )
-    bearish_pin = (
-        upper_wick >= max(body * 2, full_range * 0.45)
-        and row["закрытие"] < row["открытие"]
+
+    atr_safe = df["atr"].replace(0, 0.000001)
+
+    plus_di = 100 * plus_dm.ewm(
+        alpha=1/14, adjust=False
+    ).mean() / atr_safe
+
+    minus_di = 100 * minus_dm.ewm(
+        alpha=1/14, adjust=False
+    ).mean() / atr_safe
+
+    dx = 100 * (
+        (plus_di - minus_di).abs()
+        / (plus_di + minus_di).replace(0, 0.000001)
     )
-    return bullish_engulf or bullish_pin, bearish_engulf or bearish_pin
+
+    df["adx"] = dx.ewm(
+        alpha=1/14, adjust=False
+    ).mean()
+
+    df["plus_di"] = plus_di
+    df["minus_di"] = minus_di
+
+    # VWAP за последние 96 свечей
+    typical = (high + low + close) / 3
+
+    pv = typical * volume
+
+    df["vwap"] = (
+        pv.rolling(96).sum()
+        / volume.rolling(96).sum().replace(0, 0.000001)
+    )
+
+    # Bollinger Bands
+    middle = close.rolling(20).mean()
+    std = close.rolling(20).std()
+
+    df["bb_upper"] = middle + 2 * std
+    df["bb_lower"] = middle - 2 * std
+
+    # Средний объём
+    df["volume_avg"] = volume.rolling(20).mean()
+
+    return df
 
 
-# ---------------- ПОИСК СИГНАЛА ----------------
+# ==================================================
+# 6. GOLD SNIPER PRO — ПОИСК СИГНАЛА
+# ==================================================
 
-def анализ_рынка():
-    category, symbol = РЫНОК
-    m15 = индикаторы(получить_свечи(category, symbol, "15"))
-    h1 = индикаторы(получить_свечи(category, symbol, "60"))
+def analyze_market():
 
-    row = m15.iloc[-1]
-    prev = m15.iloc[-2]
-    hrow = h1.iloc[-1]
+    global last_error
 
-    price = float(row["закрытие"])
-    atr = float(row["ATR"])
-    rsi = float(row["RSI"])
-    adx = float(row["ADX"])
+    df = get_candles()
+    df = calculate_indicators(df)
+
+    current = df.iloc[-1]
+    previous = df.iloc[-2]
+
+    price = float(current["close"])
+    atr = float(current["atr"])
+    adx = float(current["adx"])
+    rsi = float(current["rsi"])
 
     if pd.isna(atr) or atr <= 0:
-        return None
-    atr_percent = atr / price
-    if not 0.0005 <= atr_percent <= 0.025:
-        return None
+        raise Exception("Ошибка расчёта ATR")
 
-    h1_up = hrow["EMA50"] > hrow["EMA200"] and hrow["закрытие"] > hrow["EMA50"]
-    h1_down = hrow["EMA50"] < hrow["EMA200"] and hrow["закрытие"] < hrow["EMA50"]
+    if pd.isna(adx) or pd.isna(rsi):
+        raise Exception("Недостаточно данных индикаторов")
 
-    recent = m15.iloc[-12:-2]
-    old_high = float(recent["максимум"].max())
-    old_low = float(recent["минимум"].min())
-    sweep_low = row["минимум"] < old_low and price > old_low
-    sweep_high = row["максимум"] > old_high and price < old_high
+    buy_checks = [
+        current["ema50"] > current["ema200"],
+        price > current["ema50"],
+        rsi > 52 and rsi < 72,
+        current["macd_hist"] > 0,
+        adx >= MIN_ADX and current["plus_di"] > current["minus_di"],
+        price > current["vwap"]
+    ]
 
-    structure_up = price > float(m15.iloc[-4:-1]["максимум"].max())
-    structure_down = price < float(m15.iloc[-4:-1]["минимум"].min())
-    bull_candle, bear_candle = свечной_сигнал(row, prev)
+    sell_checks = [
+        current["ema50"] < current["ema200"],
+        price < current["ema50"],
+        rsi < 48 and rsi > 28,
+        current["macd_hist"] < 0,
+        adx >= MIN_ADX and current["minus_di"] > current["plus_di"],
+        price < current["vwap"]
+    ]
 
-    buy, sell = 0, 0
-    buy_reasons, sell_reasons = [], []
+    buy_score = sum(bool(x) for x in buy_checks)
+    sell_score = sum(bool(x) for x in sell_checks)
 
-    if h1_up:
-        buy += 2
-        buy_reasons.append("Тренд H1 направлен вверх")
-    if h1_down:
-        sell += 2
-        sell_reasons.append("Тренд H1 направлен вниз")
+    if buy_score >= MIN_SCORE and buy_score > sell_score:
+        direction = "BUY"
+        score = buy_score
 
-    if row["EMA20"] > row["EMA50"] and price > row["EMA20"]:
-        buy += 1
-        buy_reasons.append("EMA20 выше EMA50")
-    if row["EMA20"] < row["EMA50"] and price < row["EMA20"]:
-        sell += 1
-        sell_reasons.append("EMA20 ниже EMA50")
+    elif sell_score >= MIN_SCORE and sell_score > buy_score:
+        direction = "SELL"
+        score = sell_score
 
-    if 50 < rsi < 72:
-        buy += 1
-        buy_reasons.append("RSI подтверждает рост")
-    if 28 < rsi < 50:
-        sell += 1
-        sell_reasons.append("RSI подтверждает снижение")
-
-    if row["MACD"] > row["MACD_SIGNAL"]:
-        buy += 1
-        buy_reasons.append("MACD направлен вверх")
-    if row["MACD"] < row["MACD_SIGNAL"]:
-        sell += 1
-        sell_reasons.append("MACD направлен вниз")
-
-    if adx >= 16 and row["PLUS_DI"] > row["MINUS_DI"]:
-        buy += 1
-        buy_reasons.append("ADX/DI подтверждает покупателей")
-    if adx >= 16 and row["MINUS_DI"] > row["PLUS_DI"]:
-        sell += 1
-        sell_reasons.append("ADX/DI подтверждает продавцов")
-
-    if pd.notna(row["VWAP"]) and price > row["VWAP"]:
-        buy += 1
-        buy_reasons.append("Цена выше VWAP")
-    if pd.notna(row["VWAP"]) and price < row["VWAP"]:
-        sell += 1
-        sell_reasons.append("Цена ниже VWAP")
-
-    if pd.notna(row["ОБЪЁМ_ОТНОСИТЕЛЬНО"]):
-        if row["ОБЪЁМ_ОТНОСИТЕЛЬНО"] >= 1.2 and price > row["открытие"]:
-            buy += 1
-            buy_reasons.append("Объём выше среднего")
-        elif row["ОБЪЁМ_ОТНОСИТЕЛЬНО"] >= 1.2 and price < row["открытие"]:
-            sell += 1
-            sell_reasons.append("Объём выше среднего")
-
-    if sweep_low:
-        buy += 2
-        buy_reasons.append("Снятие ликвидности снизу")
-    if sweep_high:
-        sell += 2
-        sell_reasons.append("Снятие ликвидности сверху")
-
-    if structure_up:
-        buy += 1
-        buy_reasons.append("Пробой локальной структуры вверх")
-    if structure_down:
-        sell += 1
-        sell_reasons.append("Пробой локальной структуры вниз")
-
-    if bull_candle:
-        buy += 1
-        buy_reasons.append("Бычья свечная модель")
-    if bear_candle:
-        sell += 1
-        sell_reasons.append("Медвежья свечная модель")
-
-    if buy >= МИНИМАЛЬНЫЙ_БАЛЛ and buy >= sell + 2 and h1_up:
-        direction, score, reasons = "ПОКУПКА", buy, buy_reasons
-    elif sell >= МИНИМАЛЬНЫЙ_БАЛЛ and sell >= buy + 2 and h1_down:
-        direction, score, reasons = "ПРОДАЖА", sell, sell_reasons
     else:
+        last_error = "Рынок пока не дал достаточно подтверждений"
         return None
 
-    risk = atr * МНОЖИТЕЛЬ_СТОПА
-    if direction == "ПОКУПКА":
-        stop = price - risk
-        targets = [price + risk * r for r in ЦЕЛИ_R]
+    # Проверка свечного импульса
+    candle_up = current["close"] > current["open"]
+    candle_down = current["close"] < current["open"]
+
+    if direction == "BUY" and not candle_up:
+        return None
+
+    if direction == "SELL" and not candle_down:
+        return None
+
+    # Расчёт риска и целей
+    if direction == "BUY":
+        stop = price - atr * 1.3
+        tp1 = price + atr * 1.3
+        tp2 = price + atr * 2.0
+        tp3 = price + atr * 3.0
+
     else:
-        stop = price + risk
-        targets = [price - risk * r for r in ЦЕЛИ_R]
+        stop = price + atr * 1.3
+        tp1 = price - atr * 1.3
+        tp2 = price - atr * 2.0
+        tp3 = price - atr * 3.0
+
+    timestamp = int(current["time"])
+
+    message = (
+        "🎯 GOLD SNIPER PRO\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"📊 Инструмент: {SYMBOL}\n"
+        "⏱ Таймфрейм: M15\n\n"
+        f"🚀 СИГНАЛ: {direction}\n"
+        f"⭐ Подтверждения: {score}/6\n\n"
+        f"💰 Вход: {price:.2f}\n"
+        f"🛑 Stop Loss: {stop:.2f}\n\n"
+        f"🎯 TP1: {tp1:.2f}\n"
+        f"🎯 TP2: {tp2:.2f}\n"
+        f"🎯 TP3: {tp3:.2f}\n\n"
+        f"📈 RSI: {rsi:.1f}\n"
+        f"💪 ADX: {adx:.1f}\n"
+        f"📉 EMA 50: {current['ema50']:.2f}\n"
+        f"📉 EMA 200: {current['ema200']:.2f}\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "⚠️ Сигнал не гарантирует прибыль.\n"
+        "Проверь цену у своего брокера."
+    )
 
     return {
-        "направление": direction,
-        "вход": price,
-        "стоп": stop,
-        "цели": targets,
-        "балл": score,
-        "RSI": rsi,
-        "ADX": adx,
-        "время": int(row["время"]),
-        "причины": reasons,
+        "timestamp": timestamp,
+        "message": message,
+        "direction": direction
     }
 
 
-# ---------------- ТЕКСТ СООБЩЕНИЯ ----------------
+# ==================================================
+# 7. ПРОВЕРКА НОВОЙ СВЕЧИ
+# ==================================================
 
-def цена(x):
-    return f"{x:.4f}".rstrip("0").rstrip(".")
+def check_market():
 
+    global last_candle, last_signal, last_error
 
-def сообщение_сигнала(s):
-    emoji = "🟢" if s["направление"] == "ПОКУПКА" else "🔴"
-    причины = "\n".join("• " + x for x in s["причины"])
-    return (
-        f"{emoji} СИГНАЛ: {s['направление']}\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        f"Инструмент: {РЫНОК[1]}\n"
-        "Таймфрейм: 15 минут\n"
-        "Фильтр тренда: 1 час\n\n"
-        f"🎯 Цена входа: {цена(s['вход'])}\n"
-        f"🛑 Стоп-лосс: {цена(s['стоп'])}\n"
-        f"🥇 Цель 1: {цена(s['цели'][0])}\n"
-        f"🥈 Цель 2: {цена(s['цели'][1])}\n"
-        f"🥉 Цель 3: {цена(s['цели'][2])}\n\n"
-        f"⭐ Балл системы: {s['балл']}/12\n"
-        f"RSI: {s['RSI']:.1f} | ADX: {s['ADX']:.1f}\n\n"
-        f"Причины сигнала:\n{причины}\n\n"
-        "⚠️ Сигнал не гарантирует прибыль. Проверь цену, спред "
-        "и размер риска перед сделкой."
-    )
-
-
-# ---------------- КОМАНДЫ TELEGRAM ----------------
-
-async def старт(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    ПОДПИСЧИКИ.add(update.effective_chat.id)
-    await update.message.reply_text(
-        "🎯 GOLD SNIPER PRO запущен!\n\n"
-        "Язык: русский\nРынок: Bybit\nТаймфрейм: 15 минут\n"
-        "Сигналы: ПОКУПКА и ПРОДАЖА\nРежим: автоматический\n\n"
-        "Команды:\n/status — состояние\n/test — проверить Bybit\n"
-        "/stop — остановить сигналы\n/resume — включить сигналы"
-    )
-
-
-async def статус(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    market = f"{РЫНОК[1]} ({РЫНОК[0]})" if РЫНОК else "не подключён"
-    await update.message.reply_text(
-        "📊 СОСТОЯНИЕ БОТА\n"
-        f"Работа: {'ВКЛЮЧЕНА' if БОТ_ВКЛЮЧЕН else 'ПАУЗА'}\n"
-        f"Инструмент: {market}\nТаймфрейм: 15 минут\n"
-        f"Минимальный балл: {МИНИМАЛЬНЫЙ_БАЛЛ}\n"
-        "Автоматическое открытие сделок: НЕТ"
-    )
-
-
-async def остановить(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    global БОТ_ВКЛЮЧЕН
-    БОТ_ВКЛЮЧЕН = False
-    await update.message.reply_text("⏸ Сигналы остановлены. Для включения: /resume")
-
-
-async def включить(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    global БОТ_ВКЛЮЧЕН
-    БОТ_ВКЛЮЧЕН = True
-    await update.message.reply_text("▶️ Автоматические сигналы включены.")
-
-
-async def тест(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
-        category, symbol = РЫНОК
-        df = await asyncio.to_thread(
-            получить_свечи, category, symbol, "15", 230
+        signal = analyze_market()
+
+        df = get_candles()
+        candle_time = int(df.iloc[-1]["time"])
+
+        if candle_time == last_candle:
+            return
+
+        last_candle = candle_time
+
+        if signal is not None:
+            last_signal = signal
+            send_all(signal["message"])
+            print("НОВЫЙ СИГНАЛ:", signal["direction"])
+        else:
+            print("Новая свеча. Сигнала нет.")
+
+        last_error = "Ошибок пока нет"
+
+    except Exception as e:
+        last_error = str(e)
+        print("Ошибка анализа:", last_error)
+
+
+# ==================================================
+# 8. КОМАНДЫ TELEGRAM
+# ==================================================
+
+def handle_message(update):
+
+    message = update.get("message", {})
+
+    if not message:
+        return
+
+    chat_id = message["chat"]["id"]
+    text = message.get("text", "").strip().lower()
+
+    if text.startswith("/start"):
+
+        chat_ids.add(chat_id)
+
+        send_message(
+            chat_id,
+            "🎯 GOLD SNIPER PRO\n\n"
+            "Бот запущен!\n"
+            "Я анализирую золото на M15.\n\n"
+            "/signal — проверить рынок\n"
+            "/status — состояние бота\n"
+            "/help — помощь\n\n"
+            "Сигналы BUY и SELL будут приходить автоматически."
         )
-        last = df.iloc[-1]
-        await update.message.reply_text(
-            "✅ Связь с Bybit работает.\n"
-            f"Инструмент: {symbol}\n"
-            f"Последняя закрытая свеча: "
-            f"{time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(last['время']/1000))}\n"
-            f"Цена закрытия: {цена(last['закрытие'])}"
+
+    elif text.startswith("/help"):
+
+        send_message(
+            chat_id,
+            "📖 КОМАНДЫ БОТА\n\n"
+            "/start — подключить уведомления\n"
+            "/signal — получить анализ\n"
+            "/status — проверить работу бота"
         )
-    except Exception as error:
-        await update.message.reply_text(f"❌ Ошибка проверки Bybit:\n{error}")
 
+    elif text.startswith("/status"):
 
-# ---------------- АВТОМАТИЧЕСКАЯ ПРОВЕРКА ----------------
+        send_message(
+            chat_id,
+            "🟢 GOLD SNIPER PRO\n\n"
+            f"Инструмент: {SYMBOL}\n"
+            "Таймфрейм: M15\n"
+            "Режим: автоматический\n"
+            f"Последняя информация: {last_error}"
+        )
 
-async def сканер(app):
-    global ПОСЛЕДНЯЯ_СВЕЧА, ПОСЛЕДНИЙ_СИГНАЛ
+    elif text.startswith("/signal"):
 
-    while True:
+        send_message(chat_id, "🔍 Анализирую рынок...")
+
         try:
-            if БОТ_ВКЛЮЧЕН and ПОДПИСЧИКИ:
-                signal = await asyncio.to_thread(анализ_рынка)
-                category, symbol = РЫНОК
-                candles = await asyncio.to_thread(
-                    получить_свечи, category, symbol, "15", 230
+            signal = analyze_market()
+
+            if signal:
+                send_message(chat_id, signal["message"])
+            else:
+                send_message(
+                    chat_id,
+                    "⏳ Сейчас нет достаточно сильного сигнала.\n"
+                    "Ждём подтверждения."
                 )
-                candle_time = int(candles.iloc[-1]["время"])
 
-                # Каждую закрытую M15-свечу проверяем только один раз.
-                if candle_time != ПОСЛЕДНЯЯ_СВЕЧА:
-                    ПОСЛЕДНЯЯ_СВЕЧА = candle_time
-
-                    if signal and signal["время"] == candle_time:
-                        cooldown = ПАУЗА_СВЕЧЕЙ * 15 * 60 * 1000
-                        allowed = (
-                            ПОСЛЕДНИЙ_СИГНАЛ is None
-                            or candle_time - ПОСЛЕДНИЙ_СИГНАЛ >= cooldown
-                        )
-                        if allowed:
-                            text = сообщение_сигнала(signal)
-                            for chat_id in list(ПОДПИСЧИКИ):
-                                try:
-                                    await app.bot.send_message(
-                                        chat_id=chat_id, text=text
-                                    )
-                                except Exception:
-                                    журнал.exception("Ошибка отправки в Telegram")
-                            ПОСЛЕДНИЙ_СИГНАЛ = candle_time
-                    else:
-                        журнал.info("Качественного сигнала нет — ожидание.")
-        except Exception:
-            журнал.exception("Ошибка анализа рынка")
-
-        await asyncio.sleep(ПРОВЕРКА_СЕКУНД)
+        except Exception as e:
+            send_message(
+                chat_id,
+                "Ошибка анализа: " + str(e)
+            )
 
 
-async def после_запуска(app):
-    global РЫНОК
-    РЫНОК = await asyncio.to_thread(найти_рынок)
-    журнал.info("Подключён рынок: %s / %s", РЫНОК[0], РЫНОК[1])
-    app.bot_data["задача"] = asyncio.create_task(сканер(app))
-
-
-async def после_остановки(app):
-    task = app.bot_data.get("задача")
-    if task:
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-
-
-# ---------------- ЗАПУСК ----------------
+# ==================================================
+# 9. ЗАПУСК
+# ==================================================
 
 def main():
-    if not ТОКЕН:
-        raise SystemExit(
-            "Не задан BOT_TOKEN. Добавь токен в Secrets / переменные окружения."
+
+    global last_error
+
+    if (
+        not BOT_TOKEN
+        or BOT_TOKEN == "ВСТАВЬ_СЮДА_ТОКЕН_ОТ_BOTFATHER"
+    ):
+        raise RuntimeError(
+            "Вставь токен Telegram в начало файла main.py"
         )
 
-    app = (
-        Application.builder()
-        .token(ТОКЕН)
-        .post_init(после_запуска)
-        .post_shutdown(после_остановки)
-        .build()
-    )
+    threading.Thread(
+        target=start_web,
+        daemon=True
+    ).start()
 
-    app.add_handler(CommandHandler("start", старт))
-    app.add_handler(CommandHandler("status", статус))
-    app.add_handler(CommandHandler("test", тест))
-    app.add_handler(CommandHandler("stop", остановить))
-    app.add_handler(CommandHandler("resume", включить))
+    print("GOLD SNIPER PRO ЗАПУЩЕН")
 
-    журнал.info("Запуск GOLD SNIPER PRO...")
-    app.run_polling()
+    offset = None
+    next_check = 0
+
+    while True:
+
+        try:
+            updates = get_updates(offset)
+
+            for update in updates:
+
+                offset = update["update_id"] + 1
+                handle_message(update)
+
+            if time.time() >= next_check:
+                check_market()
+                next_check = time.time() + CHECK_SECONDS
+
+        except Exception as e:
+            last_error = str(e)
+            print("Главная ошибка:", e)
+            time.sleep(5)
 
 
 if __name__ == "__main__":
