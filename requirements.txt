@@ -2,3 +2,4 @@ python-telegram-bot==13.15
 requests
 pandas
 Flask==2.2.3
+Werkzeug==2.2.3
