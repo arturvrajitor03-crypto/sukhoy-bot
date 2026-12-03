@@ -1,5 +1,4 @@
-
-python-telegram-bot==21.10
+python-telegram-bot==13.15
 requests
 pandas
-flask
+Flask==2.2.3
