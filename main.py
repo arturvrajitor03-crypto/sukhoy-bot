@@ -1,372 +1,224 @@
 
 import os
-import json
-import time
-import logging
 import asyncio
+import logging
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
-import requests
 import pandas as pd
+import requests
 from openai import OpenAI
 from telegram import Update
 from telegram.ext import (
     Application,
     CommandHandler,
-    ContextTypes
+    ContextTypes,
 )
 
-# =========================================
-# НАСТРОЙКИ
-# =========================================
+# =========================================================
+# GOLD AI PRO — НАСТРОЙКИ
+# =========================================================
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
-TWELVE_KEY = os.getenv("TWELVE_DATA_API_KEY", "").strip()
-CHAT_ID = os.getenv("CHAT_ID", "").strip()
+TWELVE_DATA_API_KEY = os.getenv("TWELVE_DATA_API_KEY", "").strip()
 
-MODEL = os.getenv("OPENAI_MODEL", "gpt-4.1-mini").strip()
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4.1-mini").strip()
+SYMBOL = os.getenv("SYMBOL", "XAU/USD").strip()
 
-SYMBOL = "XAU/USD"
-OUTPUT_SIZE = 300
+CHAT_ID_ENV = os.getenv("CHAT_ID", "").strip()
+ADMIN_CHAT_ID_ENV = os.getenv("ADMIN_CHAT_ID", "").strip()
+
+AUTO_ALERTS = os.getenv("AUTO_ALERTS", "true").lower() == "true"
+MONITOR_INTERVAL = int(os.getenv("MONITOR_INTERVAL_SECONDS", "900"))
+
+TWELVE_URL = "https://api.twelvedata.com/time_series"
 
 TIMEFRAMES = {
-    "M5": "5min",
-    "M15": "15min",
-    "H1": "1h",
-    "H4": "4h"
+    "M5": ("5min", 5),
+    "M15": ("15min", 15),
+    "H1": ("1h", 60),
+    "H4": ("4h", 240),
 }
 
-# Сколько времени используем обычный кэш
-CACHE_TTL = {
-    "5min": 60,
-    "15min": 180,
-    "1h": 600,
-    "4h": 1800
+# Максимальный допустимый возраст последней закрытой свечи
+MAX_AGE_MINUTES = {
+    "M5": 20,
+    "M15": 45,
+    "H1": 150,
+    "H4": 600,
 }
 
-# Максимальный возраст резервных данных
-MAX_STALE = {
-    "5min": 600,
-    "15min": 1800,
-    "1h": 7200,
-    "4h": 21600
-}
+REQUEST_TIMEOUT = 20
+CACHE_SECONDS = 60
 
-API_URL = "https://api.twelvedata.com/time_series"
+# =========================================================
+# ЛОГИ
+# =========================================================
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(message)s"
+    format="%(asctime)s | %(levelname)s | %(message)s",
 )
 
-log = logging.getLogger("GOLD-AI")
+logger = logging.getLogger("GOLD_AI_PRO")
 
-http = requests.Session()
-http.headers.update({
-    "User-Agent": "GOLD-AI/2.0"
-})
+# =========================================================
+# ГЛОБАЛЬНЫЕ ПЕРЕМЕННЫЕ
+# =========================================================
 
-ai = None
-
-last_analysis = "Анализ ещё не проводился"
-
-market_cache = {}
-cache_lock = threading.Lock()
 api_lock = threading.Lock()
 analysis_lock = threading.Lock()
 
-api_cooldown_until = 0
+cache = {}
+last_alert_key = None
 
-class MarketDataError(Exception):
-    pass
+monitor_enabled = AUTO_ALERTS
+monitor_task = None
+
+alert_chat_id = int(CHAT_ID_ENV) if CHAT_ID_ENV.isdigit() else None
+admin_chat_id = int(ADMIN_CHAT_ID_ENV) if ADMIN_CHAT_ID_ENV.isdigit() else None
+
+openai_client = None
+
+if OPENAI_API_KEY:
+    openai_client = OpenAI(api_key=OPENAI_API_KEY)
 
 
-# =========================================
+# =========================================================
 # ПРОВЕРКА НАСТРОЕК
-# =========================================
+# =========================================================
 
-def check_config():
-
+def check_settings():
     missing = []
 
     if not BOT_TOKEN:
         missing.append("BOT_TOKEN")
 
-    if not OPENAI_API_KEY:
-        missing.append("OPENAI_API_KEY")
-
-    if not TWELVE_KEY:
+    if not TWELVE_DATA_API_KEY:
         missing.append("TWELVE_DATA_API_KEY")
-
-    if not CHAT_ID:
-        missing.append("CHAT_ID")
 
     if missing:
         raise RuntimeError(
-            "Не заданы переменные Render: "
+            "Не заданы обязательные переменные Render: "
             + ", ".join(missing)
         )
 
-    if not CHAT_ID.lstrip("-").isdigit():
-        raise RuntimeError("CHAT_ID должен быть числом")
 
+# =========================================================
+# ПОЛУЧЕНИЕ РЫНОЧНЫХ ДАННЫХ
+# =========================================================
 
-def allowed(update: Update):
+def fetch_candles(timeframe_name):
+    interval, minutes = TIMEFRAMES[timeframe_name]
 
-    if not update.effective_chat:
-        return False
+    now = datetime.now(timezone.utc)
 
-    return str(update.effective_chat.id) == CHAT_ID
-
-
-# =========================================
-# КЭШ И РЕЗЕРВНЫЕ ДАННЫЕ
-# =========================================
-
-def get_cached(interval, allow_stale=False):
-
-    with cache_lock:
-
-        cached = market_cache.get(interval)
-
-        if not cached:
-            return None
-
-        df, saved_time = cached
-
-        age = time.monotonic() - saved_time
-
-        if age <= CACHE_TTL[interval]:
-            log.info("Используем свежий кэш %s", interval)
-            return df.copy(), age, False
-
-        if allow_stale and age <= MAX_STALE[interval]:
-            log.warning(
-                "Используем резервный кэш %s, возраст %.0f сек.",
-                interval,
-                age
-            )
-            return df.copy(), age, True
-
-    return None
-
-
-def save_cache(interval, df):
-
-    with cache_lock:
-        market_cache[interval] = (
-            df.copy(),
-            time.monotonic()
-        )
-
-
-# =========================================
-# ПОЛУЧЕНИЕ СВЕЧЕЙ
-# =========================================
-
-def get_candles(interval):
-
-    global api_cooldown_until
-
-    # 1. Проверяем свежий кэш
-    cached = get_cached(interval)
+    cache_key = timeframe_name
+    cached = cache.get(cache_key)
 
     if cached:
-        return cached[0]
+        cache_time, cached_df = cached
 
-    # 2. Проверяем ограничение API
-    if time.monotonic() < api_cooldown_until:
-
-        cached = get_cached(interval, allow_stale=True)
-
-        if cached:
-            return cached[0]
-
-        raise MarketDataError(
-            "Twelve Data временно ограничил запросы. "
-            "Нет сохранённых данных для этого таймфрейма."
-        )
+        if (now - cache_time).total_seconds() < CACHE_SECONDS:
+            return cached_df.copy()
 
     params = {
         "symbol": SYMBOL,
         "interval": interval,
-        "outputsize": OUTPUT_SIZE,
-        "apikey": TWELVE_KEY,
+        "outputsize": 300,
+        "order": "ASC",
         "timezone": "UTC",
-        "format": "JSON"
+        "apikey": TWELVE_DATA_API_KEY,
     }
 
-    error_message = None
-
-    # Все запросы к API выполняются последовательно
     with api_lock:
-
-        # Повторно проверяем кэш после ожидания блокировки
-        cached = get_cached(interval)
-
-        if cached:
-            return cached[0]
-
-        try:
-
-            response = http.get(
-                API_URL,
-                params=params,
-                timeout=(10, 25)
-            )
-
-            if response.status_code == 429:
-
-                retry = response.headers.get(
-                    "Retry-After",
-                    "60"
-                )
-
-                try:
-                    wait = min(max(int(retry), 15), 300)
-                except (ValueError, TypeError):
-                    wait = 60
-
-                api_cooldown_until = (
-                    time.monotonic() + wait
-                )
-
-                raise MarketDataError(
-                    f"Twelve Data: лимит запросов 429. "
-                    f"Повтор через {wait} секунд."
-                )
-
-            response.raise_for_status()
-
-            data = response.json()
-
-            if data.get("status") == "error" or "values" not in data:
-
-                message = data.get(
-                    "message",
-                    "Нет рыночных данных"
-                )
-
-                code = str(data.get("code", ""))
-
-                if code == "429":
-                    api_cooldown_until = (
-                        time.monotonic() + 60
-                    )
-
-                raise MarketDataError(
-                    f"Twelve Data: {message}"
-                )
-
-            df = pd.DataFrame(data["values"])
-
-            required = [
-                "datetime",
-                "open",
-                "high",
-                "low",
-                "close"
-            ]
-
-            if not all(
-                col in df.columns for col in required
-            ):
-                raise MarketDataError(
-                    "В ответе отсутствуют необходимые поля."
-                )
-
-            for col in ["open", "high", "low", "close"]:
-
-                df[col] = pd.to_numeric(
-                    df[col],
-                    errors="coerce"
-                )
-
-            df["datetime"] = pd.to_datetime(
-                df["datetime"],
-                utc=True,
-                errors="coerce"
-            )
-
-            df = (
-                df.dropna(subset=required)
-                .sort_values("datetime")
-                .reset_index(drop=True)
-            )
-
-            if len(df) < 220:
-                raise MarketDataError(
-                    f"Недостаточно свечей: {len(df)}"
-                )
-
-            save_cache(interval, df)
-
-            log.info(
-                "Получено %s свечей: %s",
-                len(df),
-                interval
-            )
-
-            return df
-
-        except MarketDataError as e:
-            error_message = str(e)
-
-        except requests.exceptions.Timeout:
-            error_message = "Таймаут Twelve Data."
-
-        except requests.exceptions.HTTPError as e:
-            error_message = f"HTTP ошибка: {e}"
-
-        except requests.exceptions.RequestException as e:
-            error_message = f"Ошибка подключения: {e}"
-
-        except (ValueError, KeyError) as e:
-            error_message = f"Ошибка обработки данных: {e}"
-
-    # 3. При ошибке пробуем резервный кэш
-    cached = get_cached(interval, allow_stale=True)
-
-    if cached:
-
-        log.warning(
-            "Используются резервные данные %s",
-            interval
+        response = requests.get(
+            TWELVE_URL,
+            params=params,
+            timeout=REQUEST_TIMEOUT,
         )
 
-        return cached[0]
+    response.raise_for_status()
+    data = response.json()
 
-    raise MarketDataError(
-        str(error_message)
-        + " Нет актуального резервного кэша."
+    if "values" not in data:
+        message = data.get("message") or data.get("code") or str(data)
+        raise RuntimeError(f"Twelve Data: {message}")
+
+    df = pd.DataFrame(data["values"])
+
+    required = ["datetime", "open", "high", "low", "close"]
+
+    for column in required:
+        if column not in df.columns:
+            raise RuntimeError(
+                f"В ответе API отсутствует поле {column}"
+            )
+
+    df["datetime"] = pd.to_datetime(
+        df["datetime"],
+        utc=True,
+        errors="coerce",
     )
 
+    for column in ["open", "high", "low", "close"]:
+        df[column] = pd.to_numeric(
+            df[column],
+            errors="coerce",
+        )
 
-# =========================================
+    df = df.dropna(
+        subset=["datetime", "open", "high", "low", "close"]
+    )
+
+    df = df.sort_values("datetime").reset_index(drop=True)
+
+    # Удаляем незакрытую свечу.
+    # Время datetime — время открытия свечи.
+    candle_duration = timedelta(minutes=minutes)
+
+    closed_before = now - timedelta(seconds=3)
+
+    df = df[
+        df["datetime"] + candle_duration <= closed_before
+    ].copy()
+
+    if len(df) < 220:
+        raise RuntimeError(
+            f"Недостаточно закрытых свечей для {timeframe_name}: "
+            f"{len(df)}"
+        )
+
+    df = calculate_indicators(df)
+
+    cache[cache_key] = (now, df.copy())
+
+    return df
+
+
+# =========================================================
 # ИНДИКАТОРЫ
-# =========================================
+# =========================================================
 
 def calculate_indicators(df):
+    df = df.copy()
 
-    x = df.copy()
+    close = df["close"]
 
-    close = x["close"]
-
-    x["EMA20"] = close.ewm(
+    df["EMA20"] = close.ewm(
         span=20,
-        adjust=False
+        adjust=False,
     ).mean()
 
-    x["EMA50"] = close.ewm(
+    df["EMA50"] = close.ewm(
         span=50,
-        adjust=False
+        adjust=False,
     ).mean()
 
-    x["EMA200"] = close.ewm(
+    df["EMA200"] = close.ewm(
         span=200,
-        adjust=False
+        adjust=False,
     ).mean()
 
     delta = close.diff()
@@ -376,473 +228,784 @@ def calculate_indicators(df):
 
     avg_gain = gain.ewm(
         alpha=1 / 14,
-        adjust=False
+        adjust=False,
+        min_periods=14,
     ).mean()
 
     avg_loss = loss.ewm(
         alpha=1 / 14,
-        adjust=False
+        adjust=False,
+        min_periods=14,
     ).mean()
 
-    rs = avg_gain / avg_loss.replace(0, 1e-10)
+    rs = avg_gain / avg_loss.replace(0, float("nan"))
 
-    x["RSI"] = 100 - (
-        100 / (1 + rs)
-    )
+    df["RSI"] = 100 - (100 / (1 + rs))
+
+    df["RSI"] = df["RSI"].fillna(50)
 
     ema12 = close.ewm(
         span=12,
-        adjust=False
+        adjust=False,
     ).mean()
 
     ema26 = close.ewm(
         span=26,
-        adjust=False
+        adjust=False,
     ).mean()
 
-    x["MACD"] = ema12 - ema26
+    df["MACD"] = ema12 - ema26
 
-    x["MACD_SIGNAL"] = x["MACD"].ewm(
+    df["MACD_SIGNAL"] = df["MACD"].ewm(
         span=9,
-        adjust=False
+        adjust=False,
     ).mean()
+
+    df["MACD_HIST"] = (
+        df["MACD"] - df["MACD_SIGNAL"]
+    )
 
     previous_close = close.shift(1)
 
-    tr = pd.concat(
-        [
-            x["high"] - x["low"],
-            (x["high"] - previous_close).abs(),
-            (x["low"] - previous_close).abs()
-        ],
-        axis=1
+    tr1 = df["high"] - df["low"]
+
+    tr2 = (df["high"] - previous_close).abs()
+
+    tr3 = (df["low"] - previous_close).abs()
+
+    true_range = pd.concat(
+        [tr1, tr2, tr3],
+        axis=1,
     ).max(axis=1)
 
-    x["ATR"] = tr.ewm(
+    df["ATR"] = true_range.ewm(
         alpha=1 / 14,
-        adjust=False
+        adjust=False,
+        min_periods=14,
     ).mean()
 
-    return x.dropna().reset_index(drop=True)
+    return df.dropna().reset_index(drop=True)
 
 
-# =========================================
-# ПОДГОТОВКА РЫНКА
-# =========================================
+# =========================================================
+# ПРОВЕРКА СВЕЖЕСТИ ДАННЫХ
+# =========================================================
 
-def prepare_market_data():
+def check_data_age(name, df):
+    last_time = df.iloc[-1]["datetime"]
 
-    result = {}
+    now = datetime.now(timezone.utc)
 
-    for name, interval in TIMEFRAMES.items():
+    age = (now - last_time).total_seconds() / 60
 
-        log.info("Анализ таймфрейма %s", name)
+    max_age = MAX_AGE_MINUTES[name]
 
-        raw = get_candles(interval)
-
-        df = calculate_indicators(raw)
-
-        last = df.iloc[-1]
-
-        candle_time = last["datetime"]
-
-        age_seconds = max(
-            0,
-            (
-                datetime.now(timezone.utc)
-                - candle_time.to_pydatetime()
-            ).total_seconds()
+    if age < 0:
+        raise RuntimeError(
+            f"{name}: время свечи находится в будущем"
         )
 
-        stale = age_seconds > MAX_STALE[interval]
+    if age > max_age:
+        raise RuntimeError(
+            f"{name}: данные устарели "
+            f"({age:.0f} минут, максимум {max_age})"
+        )
 
-        recent = df.tail(20)
+    return age
 
-        candles = []
 
-        for _, row in recent.iterrows():
+# =========================================================
+# НАПРАВЛЕНИЕ ТРЕНДА
+# =========================================================
 
-            candles.append({
-                "time": str(row["datetime"]),
-                "open": round(float(row["open"]), 2),
-                "high": round(float(row["high"]), 2),
-                "low": round(float(row["low"]), 2),
-                "close": round(float(row["close"]), 2)
-            })
+def trend_direction(row):
+    close = float(row["close"])
+    ema20 = float(row["EMA20"])
+    ema50 = float(row["EMA50"])
 
-        result[name] = {
+    if close > ema20 > ema50:
+        return "BUY"
 
-            "price": round(float(last["close"]), 2),
+    if close < ema20 < ema50:
+        return "SELL"
 
-            "ema20": round(float(last["EMA20"]), 2),
+    return "NEUTRAL"
 
-            "ema50": round(float(last["EMA50"]), 2),
 
-            "ema200": round(float(last["EMA200"]), 2),
+# =========================================================
+# ТЕХНИЧЕСКАЯ ПРОВЕРКА
+# =========================================================
 
-            "rsi": round(float(last["RSI"]), 2),
+def build_signal(data, require_h4=True):
+    m15 = data["M15"].iloc[-1]
+    h1 = data["H1"].iloc[-1]
 
-            "macd": round(float(last["MACD"]), 4),
+    h4 = None
 
-            "macd_signal": round(
-                float(last["MACD_SIGNAL"]), 4
-            ),
+    if require_h4:
+        h4 = data["H4"].iloc[-1]
 
-            "atr": round(float(last["ATR"]), 2),
+    m15_trend = trend_direction(m15)
+    h1_trend = trend_direction(h1)
 
-            "last_candle_utc": str(candle_time),
+    h4_trend = (
+        trend_direction(h4)
+        if h4 is not None
+        else "NOT_CHECKED"
+    )
 
-            "data_age_minutes": round(
-                age_seconds / 60, 1
-            ),
+    rsi = float(m15["RSI"])
+    macd_hist = float(m15["MACD_HIST"])
 
-            "stale": stale,
+    buy_momentum = (
+        50 <= rsi <= 70
+        and macd_hist > 0
+    )
 
-            "candles": candles
+    sell_momentum = (
+        30 <= rsi <= 50
+        and macd_hist < 0
+    )
+
+    buy_conditions = [
+        m15_trend == "BUY",
+        h1_trend == "BUY",
+        buy_momentum,
+    ]
+
+    sell_conditions = [
+        m15_trend == "SELL",
+        h1_trend == "SELL",
+        sell_momentum,
+    ]
+
+    if require_h4:
+        buy_conditions.append(h4_trend == "BUY")
+        sell_conditions.append(h4_trend == "SELL")
+
+    buy_score = sum(buy_conditions)
+    sell_score = sum(sell_conditions)
+
+    needed = len(buy_conditions)
+
+    if buy_score == needed:
+        side = "BUY"
+
+    elif sell_score == needed:
+        side = "SELL"
+
+    else:
+        return {
+            "side": "WAIT",
+            "reason": "Нет полного совпадения условий",
+            "buy_score": buy_score,
+            "sell_score": sell_score,
+            "needed": needed,
+            "price": float(m15["close"]),
+            "rsi": rsi,
+            "m15_trend": m15_trend,
+            "h1_trend": h1_trend,
+            "h4_trend": h4_trend,
         }
 
-    return result
+    entry = float(m15["close"])
+    atr = float(m15["ATR"])
+
+    if atr <= 0:
+        raise RuntimeError("Некорректное значение ATR")
+
+    risk_distance = 1.5 * atr
+
+    if side == "BUY":
+        stop_loss = entry - risk_distance
+
+        tp1 = entry + risk_distance
+        tp2 = entry + risk_distance * 2
+        tp3 = entry + risk_distance * 3
+
+    else:
+        stop_loss = entry + risk_distance
+
+        tp1 = entry - risk_distance
+        tp2 = entry - risk_distance * 2
+        tp3 = entry - risk_distance * 3
+
+    # Независимая проверка геометрии сделки
+    if side == "BUY":
+        valid_levels = (
+            stop_loss < entry < tp1 < tp2 < tp3
+        )
+    else:
+        valid_levels = (
+            tp3 < tp2 < tp1 < entry < stop_loss
+        )
+
+    if not valid_levels:
+        raise RuntimeError(
+            "Проверка уровней SL/TP не пройдена"
+        )
+
+    return {
+        "side": side,
+        "reason": "Все технические условия совпали",
+        "buy_score": buy_score,
+        "sell_score": sell_score,
+        "needed": needed,
+        "price": entry,
+        "entry": entry,
+        "stop_loss": stop_loss,
+        "tp1": tp1,
+        "tp2": tp2,
+        "tp3": tp3,
+        "atr": atr,
+        "rsi": rsi,
+        "m15_trend": m15_trend,
+        "h1_trend": h1_trend,
+        "h4_trend": h4_trend,
+        "candle_time": data["M15"].iloc[-1]["datetime"],
+    }
 
 
-# =========================================
-# GOLD AI
-# =========================================
+# =========================================================
+# КОММЕНТАРИЙ OPENAI
+# =========================================================
 
-def ask_ai(market):
+def get_ai_comment(signal):
+    if not openai_client:
+        return (
+            "AI-комментарий отключён: "
+            "не задан OPENAI_API_KEY."
+        )
 
-    instructions = """
-Ты — GOLD AI, аналитик рынка XAU/USD.
+    prompt = f"""
+Ты аналитический помощник по XAU/USD.
+Отвечай только на русском языке.
 
-ОТВЕЧАЙ ТОЛЬКО НА РУССКОМ ЯЗЫКЕ.
+Техническая система уже рассчитала направление.
+Ты НЕ должен менять BUY на SELL или SELL на BUY.
+Не придумывай новости, цены, вероятности или данные.
 
-АНАЛИЗ:
+Данные:
+Направление: {signal['side']}
+Цена закрытия M15: {signal['price']:.2f}
+RSI: {signal['rsi']:.2f}
+Тренд M15: {signal['m15_trend']}
+Тренд H1: {signal['h1_trend']}
+Тренд H4: {signal['h4_trend']}
+ATR: {signal.get('atr', 0):.2f}
 
-H4 — глобальный тренд.
-H1 — подтверждение тренда.
-M15 — структура рынка.
-M5 — точка входа.
+Уровни:
+Entry: {signal.get('entry', 0):.2f}
+SL: {signal.get('stop_loss', 0):.2f}
+TP1: {signal.get('tp1', 0):.2f}
+TP2: {signal.get('tp2', 0):.2f}
+TP3: {signal.get('tp3', 0):.2f}
 
-ИНДИКАТОРЫ:
+Напиши кратко:
+1. Почему система увидела это направление.
+2. Какие факторы могут отменить сигнал.
+3. Что трейдеру следует проверить перед входом.
 
-EMA20, EMA50, EMA200, RSI, MACD, ATR.
-
-ИЩИ:
-
-- Поддержку и сопротивление.
-- Пробои и ложные пробои.
-- Развороты.
-- Импульсы и откаты.
-- Подтверждение BUY и SELL.
-
-СТРОГИЕ ПРАВИЛА:
-
-1. Не выдумывай цены.
-2. Не выдумывай новости.
-3. Не обещай прибыль.
-4. Не придумывай вероятность успеха.
-5. Если нет сигнала — WAIT.
-6. Не входи против сильного тренда без подтверждения.
-7. Учитывай ATR для Stop Loss.
-8. Не считай незакрытые свечи подтверждёнными.
-9. Не придумывай поддержку и сопротивление.
-10. Учитывай возраст котировок.
-
-ВАЖНО:
-
-Если M5.stale = true, запрещено давать
-торговый сигнал BUY или SELL.
-
-Если M5.data_age_minutes превышает 10,
-выбирай WAIT.
-
-Если данные разных таймфреймов противоречат
-друг другу, выбирай WAIT.
-
-Если данные недостаточно свежие,
-обязательно предупреди пользователя.
-
-Не выдавай старые котировки за текущие.
-
-ФОРМАТ:
-
-🎯 GOLD AI — XAU/USD
-
-📊 НАПРАВЛЕНИЕ:
-BUY / SELL / WAIT
-
-💰 ПОСЛЕДНЯЯ ЦЕНА:
-
-🕒 СВЕЖЕСТЬ ДАННЫХ:
-
-📈 H4 И H1:
-
-📉 M15:
-
-⚡ M5:
-
-🧱 ПОДДЕРЖКА:
-
-🧱 СОПРОТИВЛЕНИЕ:
-
-🎯 ПЛАН СДЕЛКИ:
-
-Вход:
-Stop Loss:
-TP1:
-TP2:
-TP3:
-
-⚖️ РИСК:
-
-🧠 ПОЧЕМУ:
-
-Если вход не подтверждён —
-укажи WAIT и не придумывай цены сделки.
-
-Не давай финансовых гарантий.
+Не добавляй новые торговые уровни.
+Не обещай прибыль.
 """
 
-    response = ai.responses.create(
+    try:
+        response = openai_client.responses.create(
+            model=OPENAI_MODEL,
+            input=prompt,
+        )
 
-        model=MODEL,
+        return response.output_text.strip()
 
-        instructions=instructions,
+    except Exception as error:
+        logger.exception("Ошибка OpenAI")
 
-        input=(
-            "Проанализируй следующие данные XAU/USD.\n"
-            + json.dumps(
-                market,
-                ensure_ascii=False
-            )
-        ),
-
-        max_output_tokens=1800,
-
-        timeout=90
-    )
-
-    answer = response.output_text.strip()
-
-    if not answer:
-        raise RuntimeError("AI вернул пустой ответ.")
-
-    return answer
+        return (
+            "AI-комментарий временно недоступен. "
+            "Технические уровни рассчитаны системой. "
+            f"Причина: {str(error)[:200]}"
+        )
 
 
-# =========================================
-# ПОЛНЫЙ АНАЛИЗ
-# =========================================
+# =========================================================
+# ПОЛНЫЙ АНАЛИЗ РЫНКА
+# =========================================================
 
 def full_analysis():
-
     with analysis_lock:
+        data = {}
 
-        market = prepare_market_data()
+        ages = {}
 
-        answer = ask_ai(market)
+        for name in ["M5", "M15", "H1", "H4"]:
+            df = fetch_candles(name)
 
-        return answer
+            ages[name] = check_data_age(name, df)
 
+            data[name] = df
 
-# =========================================
-# START
-# =========================================
+        signal = build_signal(
+            data,
+            require_h4=True,
+        )
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        signal["ages"] = ages
 
-    if not allowed(update):
-        return
+        if signal["side"] in ("BUY", "SELL"):
+            signal["ai_comment"] = get_ai_comment(signal)
 
-    await update.effective_message.reply_text(
-
-        "🤖 GOLD AI — ТВОЙ AI-АНАЛИТИК\n\n"
-
-        "Я анализирую XAU/USD.\n\n"
-
-        "/signal — полный анализ\n"
-        "/status — состояние бота\n"
-        "/why — последний анализ\n"
-        "/risk — управление риском\n"
-        "/help — помощь\n\n"
-
-        "Если сигнал не подтверждён, я выбираю WAIT."
-
-    )
+        return signal
 
 
-# =========================================
-# SIGNAL
-# =========================================
+# =========================================================
+# ФОРМАТИРОВАНИЕ СИГНАЛА
+# =========================================================
 
-async def signal(update: Update, context: ContextTypes.DEFAULT_TYPE):
+def format_signal(signal):
+    side = signal["side"]
 
-    global last_analysis
+    if side == "BUY":
+        title = "🟢 BUY — ПОКУПКА"
+    elif side == "SELL":
+        title = "🔴 SELL — ПРОДАЖА"
+    else:
+        title = "🟡 WAIT — ОЖИДАНИЕ"
 
-    if not allowed(update):
-        return
+    lines = [
+        "🥇 GOLD AI PRO",
+        "━━━━━━━━━━━━━━━━",
+        title,
+        "",
+        f"Инструмент: {SYMBOL}",
+        f"Цена: {signal['price']:.2f}",
+        f"RSI M15: {signal['rsi']:.2f}",
+        "",
+        f"Тренд M15: {signal['m15_trend']}",
+        f"Тренд H1: {signal['h1_trend']}",
+        f"Тренд H4: {signal['h4_trend']}",
+        "",
+        f"BUY условия: {signal['buy_score']}/{signal['needed']}",
+        f"SELL условия: {signal['sell_score']}/{signal['needed']}",
+        "",
+    ]
 
-    msg = await update.effective_message.reply_text(
+    if side in ("BUY", "SELL"):
+        lines.extend([
+            "📍 УРОВНИ СДЕЛКИ",
+            f"Вход: {signal['entry']:.2f}",
+            f"Stop Loss: {signal['stop_loss']:.2f}",
+            f"Take Profit 1: {signal['tp1']:.2f}",
+            f"Take Profit 2: {signal['tp2']:.2f}",
+            f"Take Profit 3: {signal['tp3']:.2f}",
+            "",
+            "🤖 AI АНАЛИЗ",
+            signal.get("ai_comment", ""),
+            "",
+        ])
+    else:
+        lines.extend([
+            "Причина: " + signal["reason"],
+            "Система не видит полного совпадения условий.",
+            "",
+        ])
 
-        "🧠 GOLD AI анализирует рынок...\n\n"
-        "Проверяю M5, M15, H1 и H4.\n"
-        "Рассчитываю индикаторы..."
+    if "ages" in signal:
+        lines.append("🕒 Возраст последних свечей:")
 
+        for name, age in signal["ages"].items():
+            lines.append(f"{name}: {age:.1f} мин.")
+
+    lines.extend([
+        "",
+        "⚠️ Это аналитический сигнал, а не гарантия прибыли.",
+        "Проверь спред, исполнение и риск перед входом.",
+    ])
+
+    return "\n".join(lines)
+
+
+# =========================================================
+# TELEGRAM: ПРОВЕРКА ДОСТУПА К МОНИТОРИНГУ
+# =========================================================
+
+def is_admin(update):
+    if admin_chat_id is None:
+        return True
+
+    return update.effective_chat.id == admin_chat_id
+
+
+# =========================================================
+# КОМАНДА /START
+# =========================================================
+
+async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global alert_chat_id
+
+    if alert_chat_id is None:
+        alert_chat_id = update.effective_chat.id
+
+    message = """
+🥇 GOLD AI PRO
+
+Бот для технического анализа XAU/USD.
+
+Команды:
+
+/signal — полный анализ рынка
+/status — состояние бота
+/why — объяснение условий сигнала
+/risk — правила управления риском
+/monitor_on — включить уведомления
+/monitor_off — выключить уведомления
+/help — помощь
+
+Анализирует M5, M15, H1 и H4.
+Использует EMA, RSI, MACD и ATR.
+
+Автоматические уведомления отправляются
+только при совпадении технических условий.
+"""
+
+    await update.message.reply_text(message)
+
+
+# =========================================================
+# КОМАНДА /SIGNAL
+# =========================================================
+
+async def signal_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "⏳ Проверяю XAU/USD. Получаю свечи и рассчитываю индикаторы..."
     )
 
     try:
+        signal = await asyncio.to_thread(full_analysis)
 
-        answer = await asyncio.to_thread(
-            full_analysis
+        await update.message.reply_text(
+            format_signal(signal)
         )
 
-        last_analysis = answer
+    except Exception as error:
+        logger.exception("Ошибка анализа")
 
-        await msg.edit_text(answer[:4000])
+        await update.message.reply_text(
+            "❌ Не удалось выполнить анализ.\n"
+            f"Причина: {str(error)[:500]}\n\n"
+            "Попробуй позже или проверь API-ключ Twelve Data."
+        )
 
-        for i in range(4000, len(answer), 4000):
 
-            await context.bot.send_message(
-                chat_id=CHAT_ID,
-                text=answer[i:i + 4000]
+# =========================================================
+# КОМАНДА /STATUS
+# =========================================================
+
+async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global monitor_enabled
+
+    chat_text = (
+        str(alert_chat_id)
+        if alert_chat_id is not None
+        else "не задан"
+    )
+
+    message = (
+        "🥇 GOLD AI PRO — STATUS\n"
+        "━━━━━━━━━━━━━━━━\n"
+        f"Инструмент: {SYMBOL}\n"
+        f"OpenAI: {'подключён' if openai_client else 'не подключён'}\n"
+        f"Twelve Data: {'ключ задан' if TWELVE_DATA_API_KEY else 'нет ключа'}\n"
+        f"Мониторинг: {'ВКЛЮЧЁН' if monitor_enabled else 'ВЫКЛЮЧЕН'}\n"
+        f"Интервал мониторинга: {MONITOR_INTERVAL} сек.\n"
+        f"Чат уведомлений: {chat_text}\n"
+    )
+
+    await update.message.reply_text(message)
+
+
+# =========================================================
+# КОМАНДА /WHY
+# =========================================================
+
+async def why_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = """
+📊 КАК РАБОТАЕТ GOLD AI PRO
+
+EMA20 / EMA50:
+Показывают направление краткосрочного тренда.
+
+EMA200:
+Используется для дополнительного понимания
+общего направления рынка.
+
+RSI:
+Помогает оценить силу движения.
+
+MACD:
+Проверяет импульс движения.
+
+ATR:
+Оценивает волатильность и помогает
+рассчитать расстояние до Stop Loss.
+
+BUY:
+Тренд M15 и H1 должен быть восходящим,
+RSI и MACD должны подтверждать движение.
+При полном анализе дополнительно проверяется H4.
+
+SELL:
+Требования противоположные.
+
+WAIT:
+Если условия не совпадают, система
+не должна заставлять тебя открывать сделку.
+"""
+
+    await update.message.reply_text(message)
+
+
+# =========================================================
+# КОМАНДА /RISK
+# =========================================================
+
+async def risk_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = """
+🛡 УПРАВЛЕНИЕ РИСКОМ
+
+1. Не рискуй большой частью депозита.
+2. Для обучения можно начать с риска 0.5–1% на сделку.
+3. Не передвигай Stop Loss дальше от входа.
+4. Не открывай несколько одинаковых сделок без расчёта общего риска.
+5. Учитывай спред и возможное проскальзывание.
+6. Сначала тестируй сигналы на демосчёте.
+
+Уровни SL и TP в боте рассчитываются
+по ATR, но это не гарантирует их достижение.
+
+Бот не знает размер твоего депозита
+и не рассчитывает размер лота автоматически.
+"""
+
+    await update.message.reply_text(message)
+
+
+# =========================================================
+# ВКЛЮЧИТЬ МОНИТОРИНГ
+# =========================================================
+
+async def monitor_on_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global monitor_enabled, alert_chat_id
+
+    if not is_admin(update):
+        await update.message.reply_text("Нет разрешения на управление мониторингом.")
+        return
+
+    monitor_enabled = True
+    alert_chat_id = update.effective_chat.id
+
+    await update.message.reply_text(
+        "🟢 Автоматический мониторинг включён.\n"
+        f"Проверка каждые {MONITOR_INTERVAL} секунд.\n"
+        "Уведомления будут приходить при появлении нового сигнала."
+    )
+
+
+# =========================================================
+# ВЫКЛЮЧИТЬ МОНИТОРИНГ
+# =========================================================
+
+async def monitor_off_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global monitor_enabled
+
+    if not is_admin(update):
+        await update.message.reply_text("Нет разрешения на управление мониторингом.")
+        return
+
+    monitor_enabled = False
+
+    await update.message.reply_text(
+        "🔴 Автоматический мониторинг выключен."
+    )
+
+
+# =========================================================
+# АВТОМАТИЧЕСКАЯ ПРОВЕРКА РЫНКА
+# =========================================================
+
+def monitor_analysis():
+    data = {}
+
+    for name in ["M15", "H1"]:
+        df = fetch_candles(name)
+
+        check_data_age(name, df)
+
+        data[name] = df
+
+    signal = build_signal(
+        data,
+        require_h4=False,
+    )
+
+    return signal
+
+
+async def monitor_loop(app: Application):
+    global last_alert_key
+
+    logger.info("Автоматический мониторинг запущен")
+
+    while True:
+        try:
+            await asyncio.sleep(MONITOR_INTERVAL)
+
+            if not monitor_enabled:
+                continue
+
+            if alert_chat_id is None:
+                logger.warning(
+                    "CHAT_ID не задан. Нельзя отправить уведомление."
+                )
+                continue
+
+            signal = await asyncio.to_thread(monitor_analysis)
+
+            if signal["side"] not in ("BUY", "SELL"):
+                continue
+
+            candle_time = signal["candle_time"]
+
+            alert_key = (
+                signal["side"],
+                str(candle_time),
             )
 
-    except Exception as e:
+            # Не отправляем повторный сигнал
+            # по одной и той же закрытой свече.
+            if alert_key == last_alert_key:
+                continue
 
-        log.exception("Ошибка анализа")
+            signal["ai_comment"] = await asyncio.to_thread(
+                get_ai_comment,
+                signal,
+            )
 
-        await msg.edit_text(
+            message = (
+                "🔔 НОВЫЙ АВТОМАТИЧЕСКИЙ СИГНАЛ\n\n"
+                + format_signal(signal)
+            )
 
-            "❌ ОШИБКА АНАЛИЗА\n\n"
-            + str(e)[:2500]
-            + "\n\nПопробуй позже. "
-            "Не открывай сделку без актуальных данных."
+            await app.bot.send_message(
+                chat_id=alert_chat_id,
+                text=message,
+            )
 
-        )
+            last_alert_key = alert_key
 
+            logger.info(
+                "Отправлено уведомление: %s",
+                signal["side"],
+            )
 
-# =========================================
-# STATUS
-# =========================================
+        except asyncio.CancelledError:
+            raise
 
-async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    if not allowed(update):
-        return
-
-    await update.effective_message.reply_text(
-
-        "🟢 GOLD AI запущен.\n\n"
-
-        "Рынок: XAU/USD\n"
-        f"Модель: {MODEL}\n"
-
-        "Таймфреймы: M5 / M15 / H1 / H4\n"
-        "Индикаторы: EMA / RSI / MACD / ATR\n"
-
-        "Кэширование: ВКЛ\n"
-        "Резервные данные: ВКЛ\n"
-        "Автоматические сделки: ВЫКЛ\n\n"
-
-        "Введи /signal для анализа."
-
-    )
+        except Exception:
+            logger.exception(
+                "Ошибка автоматического мониторинга"
+            )
 
 
-# =========================================
-# WHY
-# =========================================
-
-async def why(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    if not allowed(update):
-        return
-
-    await update.effective_message.reply_text(
-        last_analysis[:4000]
-    )
-
-
-# =========================================
-# RISK
-# =========================================
-
-async def risk(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    if not allowed(update):
-        return
-
-    await update.effective_message.reply_text(
-
-        "⚖️ GOLD AI — УПРАВЛЕНИЕ РИСКОМ\n\n"
-
-        "1. Не рискуй всем депозитом.\n"
-        "2. Всегда устанавливай Stop Loss.\n"
-        "3. Не увеличивай лот после убытка.\n"
-        "4. Не входи без подтверждения.\n"
-        "5. Учитывай спред брокера.\n"
-        "6. Не торгуй на эмоциях.\n"
-        "7. Сначала тестируй DEMO.\n\n"
-
-        "Бот не открывает сделки автоматически."
-
-    )
-
-
-# =========================================
-# HELP
-# =========================================
+# =========================================================
+# ПОМОЩЬ
+# =========================================================
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await start_command(update, context)
 
-    if not allowed(update):
-        return
 
-    await update.effective_message.reply_text(
+# =========================================================
+# ЗАПУСК И ОСТАНОВКА МОНИТОРИНГА
+# =========================================================
 
-        "📚 GOLD AI — КОМАНДЫ\n\n"
+async def post_init(app: Application):
+    global monitor_task
 
-        "/start — главное меню\n"
-        "/signal — анализ рынка\n"
-        "/status — состояние бота\n"
-        "/why — последний анализ\n"
-        "/risk — управление риском\n"
-        "/help — помощь"
-
+    monitor_task = asyncio.create_task(
+        monitor_loop(app)
     )
 
+    logger.info("GOLD AI PRO успешно запущен")
 
-# =========================================
-# ЗАПУСК
-# =========================================
+
+async def post_shutdown(app: Application):
+    global monitor_task
+
+    if monitor_task:
+        monitor_task.cancel()
+
+        try:
+            await monitor_task
+        except asyncio.CancelledError:
+            pass
+
+    logger.info("GOLD AI PRO остановлен")
+
+
+# =========================================================
+# MAIN
+# =========================================================
 
 def main():
-
-    global ai
-
-    check_config()
-
-    ai = OpenAI(
-        api_key=OPENAI_API_KEY,
-        timeout=90,
-        max_retries=2
-    )
+    check_settings()
 
     app = (
         Application.builder()
         .token(BOT_TOKEN)
+        .post_init(post_init)
+        .post_shutdown(post_shutdown)
         .build()
     )
 
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("signal", signal))
-    app.add_handler(CommandHandler("status", status))
-    app.add_handler(CommandHandler("why", why))
-    app.add_handler(CommandHandler("risk", risk))
-    app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(
+        CommandHandler("start", start_command)
+    )
 
-    log.info("GOLD AI успешно запущен")
+    app.add_handler(
+        CommandHandler("signal", signal_command)
+    )
 
-    app.run_polling()
+    app.add_handler(
+        CommandHandler("status", status_command)
+    )
+
+    app.add_handler(
+        CommandHandler("why", why_command)
+    )
+
+    app.add_handler(
+        CommandHandler("risk", risk_command)
+    )
+
+    app.add_handler(
+        CommandHandler("monitor_on", monitor_on_command)
+    )
+
+    app.add_handler(
+        CommandHandler("monitor_off", monitor_off_command)
+    )
+
+    app.add_handler(
+        CommandHandler("help", help_command)
+    )
+
+    logger.info("Запускаю Telegram polling...")
+
+    app.run_polling(
+        drop_pending_updates=True,
+        allowed_updates=Update.ALL_TYPES,
+    )
 
 
 if __name__ == "__main__":
