@@ -1,515 +1,275 @@
-import os
-import json
-import time
-import logging
-import asyncio
+import os, json, time, logging, asyncio
 from datetime import datetime, timezone
 
 import requests
 import pandas as pd
 from telegram import Update
-from telegram.ext import (
-    Application,
-    CommandHandler,
-    ContextTypes,
-)
+from telegram.ext import Application, CommandHandler, ContextTypes
 
-# ============================================================
-# GOLD AI PRO — ACTIVE MODE
-# Data: XAUS chart API (Yahoo Finance proxy)
-# No Twelve Data key required.
-# ============================================================
+# GOLD AI PRO — Render Webhook edition
+# Market feed: Yahoo Finance GC=F (gold futures proxy, NOT broker XAU/USD)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-SYMBOL = "xau"
-DATA_URL = "https://xaus.com/api/v1/chart"
-SOURCE_NAME = "XAUS chart API (Yahoo Finance proxy)"
-
-AUTO_INTERVAL_SECONDS = 15 * 60
-CACHE_TTL_SECONDS = 180
+WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").strip().rstrip("/")
+PORT = int(os.getenv("PORT", "10000"))
+SYMBOL = os.getenv("YAHOO_SYMBOL", "GC=F")
+AUTO_SECONDS = 900
 SUBSCRIBERS_FILE = "subscribers.json"
-REQUEST_TIMEOUT = 25
+CACHE = {}
+LAST_AUTO_KEY = None
 
-TIMEFRAMES = {
-    "M15": {"interval": "15m", "range": "5d"},
-    "H1": {"interval": "1h", "range": "3mo"},
-}
-
-logging.basicConfig(
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-    level=logging.INFO,
-)
-logger = logging.getLogger("GOLD_AI_PRO")
-
-SESSION = requests.Session()
-SESSION.headers.update({"User-Agent": "GOLD-AI-PRO/2.0"})
-CANDLE_CACHE = {}
-LAST_AUTO_SIGNAL_KEY = None
+logging.basicConfig(level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("GOLD_AI_PRO")
+session = requests.Session()
+session.headers.update({"User-Agent": "Mozilla/5.0"})
 
 
-class MarketDataError(Exception):
+class DataError(Exception):
     pass
 
 
-def load_subscribers():
+def subscribers():
     try:
-        with open(SUBSCRIBERS_FILE, "r", encoding="utf-8") as f:
+        with open(SUBSCRIBERS_FILE, encoding="utf-8") as f:
             return set(int(x) for x in json.load(f))
-    except (FileNotFoundError, json.JSONDecodeError, TypeError, ValueError):
+    except Exception:
         return set()
 
 
-def save_subscribers(subscribers):
+def save_subscribers(items):
     with open(SUBSCRIBERS_FILE, "w", encoding="utf-8") as f:
-        json.dump(sorted(int(x) for x in subscribers), f)
+        json.dump(sorted(items), f)
 
 
-def fetch_candles(timeframe):
+def candles(interval, period):
+    key = (interval, period)
     now = time.time()
-    cached = CANDLE_CACHE.get(timeframe)
-    if cached and now - cached["fetched_at"] < CACHE_TTL_SECONDS:
-        return cached["data"].copy(), cached["source_time"]
-
-    if timeframe == "H4":
-        h1, _ = fetch_candles("H1")
-        h4 = (
-            h1.set_index("dt")[["o", "h", "l", "c"]]
-            .resample("4h")
-            .agg({"o": "first", "h": "max", "l": "min", "c": "last"})
-            .dropna()
-            .reset_index()
-        )
-        if len(h4) < 60:
-            raise MarketDataError("Недостаточно часовых свечей для расчёта H4.")
-        source_time = h4["dt"].iloc[-1].to_pydatetime()
-        CANDLE_CACHE["H4"] = {
-            "fetched_at": time.time(),
-            "data": h4.copy(),
-            "source_time": source_time,
-        }
-        return h4, source_time
-
-    settings = TIMEFRAMES[timeframe]
-    params = {
-        "symbol": SYMBOL,
-        "range": settings["range"],
-        "interval": settings["interval"],
-    }
-
+    old = CACHE.get(key)
+    if old and now - old["at"] < 180:
+        return old["df"].copy()
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{SYMBOL}"
     try:
-        response = SESSION.get(
-            DATA_URL,
-            params=params,
-            timeout=REQUEST_TIMEOUT,
-        )
-        response.raise_for_status()
-        payload = response.json()
-    except (requests.RequestException, ValueError) as exc:
-        if cached and now - cached["fetched_at"] < 20 * 60:
-            logger.warning("Using cached %s candles after data error: %s", timeframe, exc)
-            return cached["data"].copy(), cached["source_time"]
-        raise MarketDataError(
-            f"Не удалось получить данные {timeframe} от нового источника: {exc}"
-        ) from exc
-
-    # API chart endpoint documents OHLCV points as {t,o,h,l,c,v}.
-    points = payload.get("points") if isinstance(payload, dict) else None
-    if not points and isinstance(payload, dict):
-        points = payload.get("data") or payload.get("values") or payload.get("candles")
-    if not points and isinstance(payload, list):
-        points = payload
-
-    if not points:
-        message = payload.get("message", "Источник не вернул свечи") if isinstance(payload, dict) else "Пустой ответ"
-        raise MarketDataError(f"{timeframe}: {message}")
-
-    df = pd.DataFrame(points)
-    aliases = {
-        "timestamp": "t",
-        "time": "t",
-        "datetime": "t",
-        "open": "o",
-        "high": "h",
-        "low": "l",
-        "close": "c",
-        "volume": "v",
-    }
-    for old, new in aliases.items():
-        if old in df.columns and new not in df.columns:
-            df[new] = df[old]
-
-    required = ["t", "o", "h", "l", "c"]
-    if any(col not in df.columns for col in required):
-        raise MarketDataError(
-            f"Новый источник прислал неизвестный формат свечей для {timeframe}."
-        )
-
-    for col in ["o", "h", "l", "c"]:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
-
-    # The API uses Unix timestamps for chart points.
-    if pd.api.types.is_numeric_dtype(df["t"]):
-        timestamp_unit = "ms" if float(df["t"].dropna().iloc[0]) > 10**12 else "s"
-        df["dt"] = pd.to_datetime(df["t"], unit=timestamp_unit, utc=True, errors="coerce")
-    else:
-        df["dt"] = pd.to_datetime(df["t"], utc=True, errors="coerce")
-
-    df = df.dropna(subset=["dt", "o", "h", "l", "c"])
-    df = df.sort_values("dt").drop_duplicates("dt").reset_index(drop=True)
-
-    # Ignore the newest potentially unfinished candle.
-    if len(df) > 2:
-        df = df.iloc[:-1].copy()
-
-    minimum = 60
-    if len(df) < minimum:
-        raise MarketDataError(
-            f"Недостаточно свечей {timeframe}: получено {len(df)}, нужно хотя бы {minimum}."
-        )
-
-    source_time = df["dt"].iloc[-1].to_pydatetime()
-    CANDLE_CACHE[timeframe] = {
-        "fetched_at": now,
-        "data": df.copy(),
-        "source_time": source_time,
-    }
-    return df, source_time
+        r = session.get(url, params={"interval": interval, "range": period}, timeout=20)
+        r.raise_for_status()
+        data = r.json()["chart"]
+        if data.get("error"):
+            raise DataError(str(data["error"]))
+        result = data["result"][0]
+        q = result["indicators"]["quote"][0]
+        df = pd.DataFrame({
+            "time": pd.to_datetime(result["timestamp"], unit="s", utc=True),
+            "open": q["open"], "high": q["high"],
+            "low": q["low"], "close": q["close"],
+        }).dropna()
+        df = df.sort_values("time").reset_index(drop=True)
+        if len(df) > 1:
+            df = df.iloc[:-1].copy()  # discard unfinished candle
+        if len(df) < 55:
+            raise DataError(f"Мало свечей {interval}: {len(df)}")
+        CACHE[key] = {"at": now, "df": df.copy()}
+        return df
+    except Exception as e:
+        if old and now - old["at"] < 1800:
+            log.warning("Using cached candles: %s", e)
+            return old["df"].copy()
+        raise DataError(f"Не удалось получить данные Yahoo Finance: {e}")
 
 
-def calculate_indicators(df):
-    df = df.copy()
-    close = df["c"]
-
-    df["ema20"] = close.ewm(span=20, adjust=False).mean()
-    df["ema50"] = close.ewm(span=50, adjust=False).mean()
-    df["ema200"] = close.ewm(span=200, adjust=False).mean()
-
-    delta = close.diff()
-    gain = delta.clip(lower=0)
-    loss = -delta.clip(upper=0)
-    avg_gain = gain.ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
-    avg_loss = loss.ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
-    rs = avg_gain / avg_loss.replace(0, 1e-10)
-    df["rsi"] = 100 - (100 / (1 + rs))
-
-    ema12 = close.ewm(span=12, adjust=False).mean()
-    ema26 = close.ewm(span=26, adjust=False).mean()
-    df["macd"] = ema12 - ema26
-    df["macd_signal"] = df["macd"].ewm(span=9, adjust=False).mean()
-
-    prev_close = close.shift(1)
-    tr = pd.concat(
-        [
-            df["h"] - df["l"],
-            (df["h"] - prev_close).abs(),
-            (df["l"] - prev_close).abs(),
-        ],
-        axis=1,
-    ).max(axis=1)
-    df["atr"] = tr.ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
-    return df
+def timeframe(tf):
+    if tf == "M5":
+        return candles("5m", "5d")
+    if tf == "M15":
+        return candles("15m", "5d")
+    if tf == "H1":
+        return candles("60m", "1mo")
+    if tf == "H4":
+        h1 = timeframe("H1")
+        df = h1.set_index("time").resample("4h").agg({
+            "open": "first", "high": "max", "low": "min", "close": "last"
+        }).dropna().reset_index()
+        if len(df) > 1:
+            df = df.iloc[:-1].copy()
+        return df
+    raise ValueError("Unknown timeframe")
 
 
-def score_timeframe(df):
-    df = calculate_indicators(df)
-    row = df.iloc[-1]
-    score = 0
-    reasons = []
-
-    if row["ema20"] > row["ema50"]:
-        score += 1
-        reasons.append("EMA20 выше EMA50")
-    else:
-        score -= 1
-        reasons.append("EMA20 ниже EMA50")
-
-    if row["ema50"] > row["ema200"]:
-        score += 1
-        reasons.append("EMA50 выше EMA200")
-    else:
-        score -= 1
-        reasons.append("EMA50 ниже EMA200")
-
-    if row["c"] > row["ema20"]:
-        score += 1
-        reasons.append("цена выше EMA20")
-    else:
-        score -= 1
-        reasons.append("цена ниже EMA20")
-
-    if row["rsi"] >= 53:
-        score += 1
-        reasons.append(f"RSI {row['rsi']:.1f}: бычий импульс")
-    elif row["rsi"] <= 47:
-        score -= 1
-        reasons.append(f"RSI {row['rsi']:.1f}: медвежий импульс")
-    else:
-        reasons.append(f"RSI {row['rsi']:.1f}: нейтральный")
-
-    if row["macd"] > row["macd_signal"]:
-        score += 1
-        reasons.append("MACD выше сигнальной линии")
-    else:
-        score -= 1
-        reasons.append("MACD ниже сигнальной линии")
-
-    # Recent 20-bar breakout / support-resistance context.
-    recent = df.iloc[-21:-1]
-    resistance = float(recent["h"].max())
-    support = float(recent["l"].min())
-    close_price = float(row["c"])
-
-    if close_price > resistance:
-        score += 1
-        reasons.append("цена пробила максимум последних 20 свечей")
-    elif close_price < support:
-        score -= 1
-        reasons.append("цена пробила минимум последних 20 свечей")
-    else:
-        reasons.append("цена внутри диапазона поддержки/сопротивления")
-
-    return {
-        "score": score,
-        "close": close_price,
-        "atr": float(row["atr"]),
-        "rsi": float(row["rsi"]),
-        "candle_time": row["dt"].to_pydatetime(),
-        "support": support,
-        "resistance": resistance,
-        "reasons": reasons,
-    }
-
-
-def analyze_market():
-    results = {}
-    for timeframe in ("M15", "H1", "H4"):
-        candles, _ = fetch_candles(timeframe)
-        results[timeframe] = score_timeframe(candles)
-
-    m15, h1, h4 = results["M15"], results["H1"], results["H4"]
-    total = m15["score"] * 2 + h1["score"] * 1.5 + h4["score"]
-
-    direction = "WAIT"
-    # Active mode, but require at least some H1/H4 agreement.
-    if total >= 10 and m15["score"] >= 3 and h1["score"] >= 0 and h4["score"] >= -1:
-        direction = "BUY"
-    elif total <= -10 and m15["score"] <= -3 and h1["score"] <= 0 and h4["score"] <= 1:
-        direction = "SELL"
-
-    entry = m15["close"]
-    atr = m15["atr"]
-    if pd.isna(atr) or atr <= 0:
-        raise MarketDataError("ATR не рассчитан. Попробуй позже.")
-
-    sl = tp1 = tp2 = tp3 = None
-    if direction == "BUY":
-        sl = entry - 1.5 * atr
-        risk = entry - sl
-        tp1, tp2, tp3 = entry + risk, entry + 1.8 * risk, entry + 2.5 * risk
-    elif direction == "SELL":
-        sl = entry + 1.5 * atr
-        risk = sl - entry
-        tp1, tp2, tp3 = entry - risk, entry - 1.8 * risk, entry - 2.5 * risk
-
-    newest = max(x["candle_time"] for x in results.values())
-    now = datetime.now(timezone.utc)
-    age_minutes = max(0, int((now - newest).total_seconds() / 60))
-
-    # Do not generate a trading signal from obviously stale candles.
-    if age_minutes > 120:
-        direction = "WAIT"
-        sl = tp1 = tp2 = tp3 = None
-
-    return {
-        "direction": direction,
-        "entry": entry,
-        "sl": sl,
-        "tp1": tp1,
-        "tp2": tp2,
-        "tp3": tp3,
-        "atr": atr,
-        "total": total,
-        "frames": results,
-        "age_minutes": age_minutes,
-        "signal_key": f"{direction}-{m15['candle_time'].isoformat()}",
-        "checked_at": now.strftime("%Y-%m-%d %H:%M UTC"),
-    }
-
-
-def format_signal(result):
-    direction = result["direction"]
-    header = {
-        "BUY": "🟢 BUY — ПОКУПКА",
-        "SELL": "🔴 SELL — ПРОДАЖА",
-        "WAIT": "🟡 WAIT — ЖДАТЬ",
-    }[direction]
-
-    m15, h1, h4 = result["frames"]["M15"], result["frames"]["H1"], result["frames"]["H4"]
-    lines = [
-        "🥇 GOLD AI PRO — ACTIVE",
-        header,
-        "Инструмент: XAU/USD spot chart proxy",
-        f"Время анализа: {result['checked_at']}",
-        f"Последняя свеча: примерно {result['age_minutes']} мин. назад",
-        f"Источник: {SOURCE_NAME}",
-        "",
-        f"M15: {m15['score']:+d}/6 | RSI {m15['rsi']:.1f}",
-        f"H1:  {h1['score']:+d}/6 | RSI {h1['rsi']:.1f}",
-        f"H4:  {h4['score']:+d}/6 | RSI {h4['rsi']:.1f}",
-        f"Суммарный балл: {result['total']:+.1f}",
-        "",
-        f"Цена последней свечи M15: {result['entry']:.2f}",
+def evaluate(raw):
+    d = raw.copy()
+    c = d.close
+    d["e20"] = c.ewm(span=20, adjust=False).mean()
+    d["e50"] = c.ewm(span=50, adjust=False).mean()
+    d["e200"] = c.ewm(span=200, adjust=False).mean()
+    delta = c.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
+    d["rsi"] = 100 - 100 / (1 + gain / loss.replace(0, 1e-10))
+    macd = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
+    d["macd"] = macd
+    d["msig"] = macd.ewm(span=9, adjust=False).mean()
+    prev = c.shift()
+    tr = pd.concat([d.high-d.low, (d.high-prev).abs(), (d.low-prev).abs()], axis=1).max(axis=1)
+    d["atr"] = tr.ewm(alpha=1/14, adjust=False).mean()
+    x = d.iloc[-1]
+    score, reasons = 0, []
+    tests = [
+        (x.e20 > x.e50, "EMA20 выше EMA50", "EMA20 ниже EMA50"),
+        (x.e50 > x.e200, "EMA50 выше EMA200", "EMA50 ниже EMA200"),
+        (x.close > x.e20, "цена выше EMA20", "цена ниже EMA20"),
+        (x.macd > x.msig, "MACD бычий", "MACD медвежий"),
     ]
-
-    if direction in ("BUY", "SELL"):
-        lines += [
-            f"Вход ориентир: {result['entry']:.2f}",
-            f"Stop Loss: {result['sl']:.2f}",
-            f"TP1: {result['tp1']:.2f}",
-            f"TP2: {result['tp2']:.2f}",
-            f"TP3: {result['tp3']:.2f}",
-        ]
+    for ok, yes, no in tests:
+        score += 1 if ok else -1
+        reasons.append(yes if ok else no)
+    if x.rsi >= 53:
+        score += 1; reasons.append(f"RSI {x.rsi:.1f}: вверх")
+    elif x.rsi <= 47:
+        score -= 1; reasons.append(f"RSI {x.rsi:.1f}: вниз")
     else:
-        lines += ["Входа пока нет: фильтры не подтвердили направление или данные устарели."]
+        reasons.append(f"RSI {x.rsi:.1f}: нейтральный")
+    prev20 = d.iloc[-21:-1]
+    if x.close > prev20.high.max():
+        score += 1; reasons.append("пробой максимума 20 свечей")
+    elif x.close < prev20.low.min():
+        score -= 1; reasons.append("пробой минимума 20 свечей")
+    else:
+        reasons.append("цена внутри диапазона")
+    return {"score": int(score), "price": float(x.close), "atr": float(d.atr.iloc[-1]),
+            "rsi": float(x.rsi), "time": x.time, "reasons": reasons}
 
-    lines += [
-        "",
-        "Анализ M15:",
-        *[f"• {reason}" for reason in m15["reasons"]],
-        "",
-        "⚠️ Источник графиков — прокси-данные, не котировка твоего брокера. "
-        "Сверяй цену и спред у брокера перед входом. Сигналы не гарантируют прибыль.",
-    ]
-    return "\n".join(lines)
+
+def analyze():
+    f = {t: evaluate(timeframe(t)) for t in ("M5", "M15", "H1", "H4")}
+    a, b, c, d = (f[t] for t in ("M5", "M15", "H1", "H4"))
+    total = a["score"] + 2*b["score"] + 1.5*c["score"] + d["score"]
+    side = "WAIT"
+    if total >= 14 and a["score"] >= 2 and b["score"] >= 3 and c["score"] >= 0 and d["score"] >= -1:
+        side = "BUY"
+    elif total <= -14 and a["score"] <= -2 and b["score"] <= -3 and c["score"] <= 0 and d["score"] <= 1:
+        side = "SELL"
+    last = max(v["time"] for v in f.values())
+    age = max(0, int((datetime.now(timezone.utc)-last).total_seconds()/60))
+    if age > 90:
+        side = "WAIT"
+    entry, atr = a["price"], a["atr"]
+    sl = t1 = t2 = t3 = None
+    if side == "BUY":
+        sl = entry - 1.5*atr
+        risk = entry-sl
+        t1, t2, t3 = entry+risk, entry+1.8*risk, entry+2.5*risk
+    elif side == "SELL":
+        sl = entry + 1.5*atr
+        risk = sl-entry
+        t1, t2, t3 = entry-risk, entry-1.8*risk, entry-2.5*risk
+    return {"side": side, "frames": f, "total": total, "entry": entry,
+            "sl": sl, "t1": t1, "t2": t2, "t3": t3, "age": age,
+            "key": f"{side}-{a['time']}", "now": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")}
 
 
-async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+def render(x):
+    f=x["frames"]
+    title={"BUY":"🟢 BUY — ПОКУПКА","SELL":"🔴 SELL — ПРОДАЖА","WAIT":"🟡 WAIT — ЖДАТЬ"}[x["side"]]
+    out=["🥇 GOLD AI PRO — ACTIVE",title,
+         "Данные: GC=F (фьючерс на золото, не спот XAU/USD)",
+         f"Время: {x['now']} | Свежесть свечи: {x['age']} мин.",
+         f"M5: {f['M5']['score']:+d}/6 | RSI {f['M5']['rsi']:.1f}",
+         f"M15: {f['M15']['score']:+d}/6 | RSI {f['M15']['rsi']:.1f}",
+         f"H1: {f['H1']['score']:+d}/6 | RSI {f['H1']['rsi']:.1f}",
+         f"H4: {f['H4']['score']:+d}/6 | RSI {f['H4']['rsi']:.1f}",
+         f"Общий балл: {x['total']:+.1f}", f"Цена GC=F: {x['entry']:.2f}"]
+    if x["side"] != "WAIT":
+        out += [f"Вход ориентир: {x['entry']:.2f}",f"SL: {x['sl']:.2f}",
+                f"TP1: {x['t1']:.2f}",f"TP2: {x['t2']:.2f}",f"TP3: {x['t3']:.2f}"]
+    else:
+        out += ["Нет достаточного подтверждения — сделку не открывать."]
+    out += ["", "Причины M15:", *["• "+r for r in f["M15"]["reasons"]],
+            "", "⚠️ GC=F — фьючерсный ориентир, цена отличается от брокерского XAU/USD. "
+            "Сверяй котировку и спред. Сигнал не гарантирует прибыль."]
+    return "\n".join(out)
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "🥇 GOLD AI PRO ACTIVE подключён.\n\n"
-        "Источник: XAUS chart API, без Twelve Data API-ключа.\n"
-        "Таймфреймы: M15, H1, H4.\n\n"
-        "/signal — анализ сейчас\n"
-        "/status — статус источника и бота\n"
+        "🥇 GOLD AI PRO запущен!\n\n"
+        "/signal — анализ сейчас\n/status — статус\n"
         "/auto_on — авто-сигналы каждые 15 минут\n"
-        "/auto_off — выключить авто-сигналы\n"
-        "/help — помощь"
+        "/auto_off — отключить\n/help — помощь"
     )
 
 
-async def signal_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = await update.message.reply_text("⏳ Получаю свечи золота и проверяю рынок...")
+async def signal(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = await update.message.reply_text("⏳ Анализирую золото...")
     try:
-        result = await asyncio.to_thread(analyze_market)
-        await msg.edit_text(format_signal(result))
-    except Exception as exc:
-        logger.exception("Signal error")
-        await msg.edit_text(f"⚠️ Не удалось получить анализ:\n{exc}")
+        x = await asyncio.to_thread(analyze)
+        await msg.edit_text(render(x))
+    except Exception as e:
+        log.exception("Signal error")
+        await msg.edit_text(f"⚠️ Ошибка данных/анализа:\n{e}")
 
 
-async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    subscribers = load_subscribers()
-    lines = [
-        "🥇 GOLD AI PRO — STATUS",
-        "Telegram: подключён",
-        "Источник: XAUS chart API (Yahoo Finance proxy)",
-        "Twelve Data: НЕ используется",
-        "API-ключ котировок: не требуется",
-        f"Авто-проверка: каждые {AUTO_INTERVAL_SECONDS // 60} минут",
-        f"Подписчиков: {len(subscribers)}",
-        "",
-        "Кэш:",
-    ]
-    now = time.time()
-    for tf in ("M15", "H1", "H4"):
-        item = CANDLE_CACHE.get(tf)
-        if item:
-            lines.append(f"{tf}: загружен {int(now - item['fetched_at'])} сек. назад")
-        else:
-            lines.append(f"{tf}: ещё не загружен")
-    await update.message.reply_text("\n".join(lines))
-
-
-async def auto_on_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    subscribers = load_subscribers()
-    subscribers.add(update.effective_chat.id)
-    save_subscribers(subscribers)
+async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "✅ Авто-сигналы включены. Проверка каждые 15 минут. "
-        "Сообщения отправляются только при BUY/SELL."
+        "GOLD AI PRO: работает\nРежим: ACTIVE\nИсточник: Yahoo Finance chart\n"
+        "Символ: GC=F\nTwelve Data: не используется\n"
+        f"Webhook: {'настроен' if WEBHOOK_URL else 'нет WEBHOOK_URL'}\n"
+        f"Авто-подписчиков: {len(subscribers())}"
     )
 
 
-async def auto_off_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    subscribers = load_subscribers()
-    subscribers.discard(update.effective_chat.id)
-    save_subscribers(subscribers)
+async def auto_on(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    s=subscribers(); s.add(update.effective_chat.id); save_subscribers(s)
+    await update.message.reply_text("✅ Авто-сигналы включены. Проверка каждые 15 минут.")
+
+
+async def auto_off(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    s=subscribers(); s.discard(update.effective_chat.id); save_subscribers(s)
     await update.message.reply_text("🔕 Авто-сигналы выключены.")
 
 
-async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "/signal — получить анализ\n"
-        "/status — состояние бота\n"
-        "/auto_on — включить авто-сигналы\n"
-        "/auto_off — выключить авто-сигналы\n\n"
-        "Стратегия: EMA20/50/200, RSI, MACD, ATR и пробой "
-        "локальных уровней на M15 с подтверждением H1/H4."
+        "/signal — получить анализ\n/status — статус\n"
+        "/auto_on — включить авто-сигналы\n/auto_off — выключить авто-сигналы\n\n"
+        "Индикаторы: EMA20/50/200, RSI, MACD, ATR, пробой диапазона."
     )
 
 
-async def auto_scan(context: ContextTypes.DEFAULT_TYPE):
-    global LAST_AUTO_SIGNAL_KEY
-    subscribers = load_subscribers()
-    if not subscribers:
-        return
-
+async def auto_job(context: ContextTypes.DEFAULT_TYPE):
+    global LAST_AUTO_KEY
+    s=subscribers()
+    if not s: return
     try:
-        result = await asyncio.to_thread(analyze_market)
-        if result["direction"] not in ("BUY", "SELL"):
-            return
-        if result["signal_key"] == LAST_AUTO_SIGNAL_KEY:
-            return
-
-        LAST_AUTO_SIGNAL_KEY = result["signal_key"]
-        message = format_signal(result)
-        for chat_id in list(subscribers):
-            try:
-                await context.bot.send_message(chat_id=chat_id, text=message)
-            except Exception:
-                logger.exception("Could not send signal to chat %s", chat_id)
-    except Exception:
-        logger.exception("Automatic scan failed")
+        x=await asyncio.to_thread(analyze)
+        if x["side"] not in ("BUY","SELL") or x["key"] == LAST_AUTO_KEY: return
+        LAST_AUTO_KEY=x["key"]
+        for chat in s:
+            try: await context.bot.send_message(chat_id=chat, text=render(x))
+            except Exception: log.exception("Auto message failed for %s",chat)
+    except Exception: log.exception("Auto scan failed")
 
 
-async def post_init(application: Application):
-    application.job_queue.run_repeating(
-        auto_scan,
-        interval=AUTO_INTERVAL_SECONDS,
-        first=60,
-        name="gold_ai_auto_scan",
-    )
-    logger.info("GOLD AI PRO started with XAUS chart data source")
+async def post_init(app: Application):
+    app.job_queue.run_repeating(auto_job, interval=AUTO_SECONDS, first=60, name="gold-auto")
+    log.info("GOLD AI PRO webhook app initialized")
 
 
 def main():
     if not BOT_TOKEN:
-        raise RuntimeError("Не задан BOT_TOKEN в Environment.")
-
-    app = (
-        Application.builder()
-        .token(BOT_TOKEN)
-        .post_init(post_init)
-        .build()
-    )
-    app.add_handler(CommandHandler("start", start_command))
-    app.add_handler(CommandHandler("signal", signal_command))
-    app.add_handler(CommandHandler("status", status_command))
-    app.add_handler(CommandHandler("auto_on", auto_on_command))
-    app.add_handler(CommandHandler("auto_off", auto_off_command))
-    app.add_handler(CommandHandler("help", help_command))
-
-    logger.info("Starting GOLD AI PRO polling...")
-    app.run_polling(drop_pending_updates=True)
+        raise RuntimeError("Добавь BOT_TOKEN в Render Environment.")
+    if not WEBHOOK_URL.startswith("https://"):
+        raise RuntimeError("Добавь WEBHOOK_URL=https://ИМЯ-СЕРВИСА.onrender.com в Render Environment.")
+    path = BOT_TOKEN.split(":")[0]
+    app=(Application.builder().token(BOT_TOKEN).post_init(post_init).build())
+    app.add_handler(CommandHandler("start",start))
+    app.add_handler(CommandHandler("signal",signal))
+    app.add_handler(CommandHandler("status",status))
+    app.add_handler(CommandHandler("auto_on",auto_on))
+    app.add_handler(CommandHandler("auto_off",auto_off))
+    app.add_handler(CommandHandler("help",help_cmd))
+    log.info("Starting webhook server on port %s",PORT)
+    app.run_webhook(listen="0.0.0.0",port=PORT,url_path=path,
+        webhook_url=f"{WEBHOOK_URL}/{path}",drop_pending_updates=True,
+        allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":
