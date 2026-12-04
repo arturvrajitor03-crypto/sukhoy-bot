@@ -1,4 +1,3 @@
-
 import os
 import json
 import time
@@ -24,8 +23,8 @@ from telegram.ext import (
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 
-# ID владельца
-OWNER_TELEGRAM_ID = 9238067002
+# ПРАВИЛЬНЫЙ ID ВЛАДЕЛЬЦА
+OWNER_TELEGRAM_ID = 8131803573
 
 SYMBOL = os.getenv("YAHOO_SYMBOL", "GC=F")
 
@@ -45,9 +44,7 @@ logging.basicConfig(
 log = logging.getLogger("GOLD_AI_PRO")
 
 session = requests.Session()
-session.headers.update({
-    "User-Agent": "Mozilla/5.0"
-})
+session.headers.update({"User-Agent": "Mozilla/5.0"})
 
 ACTIVE_TRADE = None
 CLOSED_TRADES = []
@@ -66,7 +63,6 @@ NEWS_CACHE = {"time": 0, "items": []}
 # =====================================================
 
 def is_owner(update):
-
     user = update.effective_user
     chat = update.effective_chat
 
@@ -79,7 +75,6 @@ def is_owner(update):
 
 
 async def owner_only(update, context):
-
     if is_owner(update):
         return True
 
@@ -94,7 +89,6 @@ async def owner_only(update, context):
 
 
 def keyboard():
-
     return ReplyKeyboardMarkup(
         [
             ["📡 СИГНАЛ", "📊 АНАЛИЗ"],
@@ -112,13 +106,9 @@ def keyboard():
 # =====================================================
 
 def load_state():
-
-    global ACTIVE_TRADE
-    global CLOSED_TRADES
-    global AUTO_ENABLED
-    global LAST_AUTO_KEY
-    global LAST_IMPULSE_KEY
-    global LAST_NEWS_ALERTS
+    global ACTIVE_TRADE, CLOSED_TRADES
+    global AUTO_ENABLED, LAST_AUTO_KEY
+    global LAST_IMPULSE_KEY, LAST_NEWS_ALERTS
 
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as f:
@@ -127,17 +117,18 @@ def load_state():
         ACTIVE_TRADE = data.get("active_trade")
         CLOSED_TRADES = data.get("closed_trades", [])
         AUTO_ENABLED = data.get("auto_enabled", True)
-
         LAST_AUTO_KEY = data.get("last_auto_key")
         LAST_IMPULSE_KEY = data.get("last_impulse_key")
         LAST_NEWS_ALERTS = set(data.get("last_news_alerts", []))
 
-    except Exception:
+    except FileNotFoundError:
         log.info("Создаётся новое состояние бота")
+
+    except Exception:
+        log.exception("Ошибка загрузки состояния")
 
 
 def save_state():
-
     data = {
         "active_trade": ACTIVE_TRADE,
         "closed_trades": CLOSED_TRADES[-3000:],
@@ -156,7 +147,6 @@ def save_state():
 
 
 async def send_owner(context, message):
-
     try:
         await context.bot.send_message(
             chat_id=OWNER_TELEGRAM_ID,
@@ -171,7 +161,6 @@ async def send_owner(context, message):
 # =====================================================
 
 def get_candles(interval="5m", period="5d"):
-
     key = (interval, period)
     now = time.time()
 
@@ -187,17 +176,18 @@ def get_candles(interval="5m", period="5d"):
 
     response = session.get(
         url,
-        params={
-            "interval": interval,
-            "range": period
-        },
+        params={"interval": interval, "range": period},
         timeout=20
     )
 
     response.raise_for_status()
 
-    data = response.json()["chart"]["result"][0]
+    result = response.json()["chart"]["result"]
 
+    if not result:
+        raise ValueError("Yahoo Finance не вернул данные")
+
+    data = result[0]
     quote = data["indicators"]["quote"][0]
 
     df = pd.DataFrame({
@@ -214,22 +204,19 @@ def get_candles(interval="5m", period="5d"):
 
     df = df.dropna().reset_index(drop=True)
 
+    # Удаляем незакрытую свечу
     if len(df) > 1:
         df = df.iloc[:-1].copy()
 
     if len(df) < 55:
         raise ValueError("Недостаточно рыночных данных")
 
-    CACHE[key] = {
-        "time": now,
-        "df": df.copy()
-    }
+    CACHE[key] = {"time": now, "df": df.copy()}
 
     return df
 
 
 def get_timeframe(tf):
-
     if tf == "M5":
         return get_candles("5m", "5d")
 
@@ -240,7 +227,6 @@ def get_timeframe(tf):
         return get_candles("60m", "6mo")
 
     if tf == "H4":
-
         df = get_candles("60m", "6mo")
 
         df = (
@@ -269,54 +255,35 @@ def get_timeframe(tf):
 # =====================================================
 
 def calculate_indicators(df):
-
     d = df.copy()
-
     close = d["close"]
 
-    d["ema20"] = close.ewm(
-        span=20,
-        adjust=False
-    ).mean()
-
-    d["ema50"] = close.ewm(
-        span=50,
-        adjust=False
-    ).mean()
-
-    d["ema200"] = close.ewm(
-        span=200,
-        adjust=False
-    ).mean()
+    d["ema20"] = close.ewm(span=20, adjust=False).mean()
+    d["ema50"] = close.ewm(span=50, adjust=False).mean()
+    d["ema200"] = close.ewm(span=200, adjust=False).mean()
 
     delta = close.diff()
 
     gain = delta.clip(lower=0).ewm(
-        alpha=1/14,
+        alpha=1 / 14,
         adjust=False
     ).mean()
 
     loss = (-delta.clip(upper=0)).ewm(
-        alpha=1/14,
+        alpha=1 / 14,
         adjust=False
     ).mean()
 
     rs = gain / loss.replace(0, 1e-10)
-
     d["rsi"] = 100 - 100 / (1 + rs)
 
     macd = (
         close.ewm(span=12, adjust=False).mean()
-        -
-        close.ewm(span=26, adjust=False).mean()
+        - close.ewm(span=26, adjust=False).mean()
     )
 
     d["macd"] = macd
-
-    d["macd_signal"] = macd.ewm(
-        span=9,
-        adjust=False
-    ).mean()
+    d["macd_signal"] = macd.ewm(span=9, adjust=False).mean()
 
     previous = close.shift(1)
 
@@ -326,79 +293,44 @@ def calculate_indicators(df):
         (d["low"] - previous).abs()
     ], axis=1).max(axis=1)
 
-    d["atr"] = tr.ewm(
-        alpha=1/14,
-        adjust=False
-    ).mean()
+    d["atr"] = tr.ewm(alpha=1 / 14, adjust=False).mean()
 
     return d
 
 
 def analyze_timeframe(tf):
-
-    df = calculate_indicators(
-        get_timeframe(tf)
-    )
-
+    df = calculate_indicators(get_timeframe(tf))
     x = df.iloc[-1]
 
     score = 0
     reasons = []
 
     checks = [
-        (
-            x.ema20 > x.ema50,
-            "EMA20 выше EMA50",
-            "EMA20 ниже EMA50"
-        ),
-        (
-            x.ema50 > x.ema200,
-            "EMA50 выше EMA200",
-            "EMA50 ниже EMA200"
-        ),
-        (
-            x.close > x.ema20,
-            "Цена выше EMA20",
-            "Цена ниже EMA20"
-        ),
-        (
-            x.macd > x.macd_signal,
-            "MACD бычий",
-            "MACD медвежий"
-        )
+        (x.ema20 > x.ema50, "EMA20 выше EMA50", "EMA20 ниже EMA50"),
+        (x.ema50 > x.ema200, "EMA50 выше EMA200", "EMA50 ниже EMA200"),
+        (x.close > x.ema20, "Цена выше EMA20", "Цена ниже EMA20"),
+        (x.macd > x.macd_signal, "MACD бычий", "MACD медвежий")
     ]
 
     for condition, positive, negative in checks:
-
         score += 1 if condition else -1
-
-        reasons.append(
-            positive if condition else negative
-        )
+        reasons.append(positive if condition else negative)
 
     if x.rsi >= 53:
-
         score += 1
         reasons.append(f"RSI {x.rsi:.1f} вверх")
-
     elif x.rsi <= 47:
-
         score -= 1
         reasons.append(f"RSI {x.rsi:.1f} вниз")
-
     else:
-
         reasons.append(f"RSI {x.rsi:.1f} нейтральный")
 
     previous = df.iloc[-21:-1]
 
     if x.close > previous["high"].max():
-
         score += 1
         reasons.append("Пробой максимума")
-
     elif x.close < previous["low"].min():
-
         score -= 1
         reasons.append("Пробой минимума")
 
@@ -417,7 +349,6 @@ def analyze_timeframe(tf):
 # =====================================================
 
 def analyze_market():
-
     frames = {
         tf: analyze_timeframe(tf)
         for tf in ("M5", "M15", "H1", "H4")
@@ -453,11 +384,7 @@ def analyze_market():
         and m15["rsi"] > 25
     )
 
-    side = (
-        "BUY" if buy
-        else "SELL" if sell
-        else "WAIT"
-    )
+    side = "BUY" if buy else "SELL" if sell else "WAIT"
 
     latest = max(
         datetime.fromisoformat(v["time"])
@@ -465,8 +392,7 @@ def analyze_market():
     )
 
     age = int(
-        (datetime.now(timezone.utc) - latest).total_seconds()
-        / 60
+        (datetime.now(timezone.utc) - latest).total_seconds() / 60
     )
 
     if age > 30:
@@ -478,19 +404,15 @@ def analyze_market():
     sl = tp1 = tp2 = tp3 = None
 
     if side == "BUY":
-
         sl = entry - 1.5 * atr
         risk = entry - sl
-
         tp1 = entry + risk
         tp2 = entry + 1.8 * risk
         tp3 = entry + 2.5 * risk
 
     elif side == "SELL":
-
         sl = entry + 1.5 * atr
         risk = sl - entry
-
         tp1 = entry - risk
         tp2 = entry - 1.8 * risk
         tp3 = entry - 2.5 * risk
@@ -506,9 +428,7 @@ def analyze_market():
         "tp3": tp3,
         "age": age,
         "key": f"{side}-{m15['time']}-{m5['time']}",
-        "now": datetime.now(timezone.utc).strftime(
-            "%d.%m.%Y %H:%M UTC"
-        )
+        "now": datetime.now(timezone.utc).strftime("%d.%m.%Y %H:%M UTC")
     }
 
 
@@ -517,7 +437,6 @@ def analyze_market():
 # =====================================================
 
 def format_signal(x):
-
     title = {
         "BUY": "🟢 BUY — ПОКУПКА",
         "SELL": "🔴 SELL — ПРОДАЖА",
@@ -534,7 +453,6 @@ def format_signal(x):
     ]
 
     if x["side"] in ("BUY", "SELL"):
-
         lines += [
             "",
             f"🛡 STOP LOSS: {x['sl']:.2f}",
@@ -546,9 +464,7 @@ def format_signal(x):
             f"⏱ Свежесть: {x['age']} мин.",
             "🎯 Автоматическое сопровождение включено"
         ]
-
     else:
-
         lines += [
             "",
             "⏳ Подтверждения нет.",
@@ -573,7 +489,6 @@ def format_signal(x):
 # =====================================================
 
 def create_trade(x):
-
     global ACTIVE_TRADE
 
     if ACTIVE_TRADE is not None:
@@ -597,12 +512,10 @@ def create_trade(x):
     }
 
     save_state()
-
     return True
 
 
 def trade_text():
-
     t = ACTIVE_TRADE
 
     if not t:
@@ -614,19 +527,14 @@ def trade_text():
         f"Направление: {t['side']}\n"
         f"💰 Вход: {t['entry']:.2f}\n"
         f"🛡 SL: {t['sl']:.2f}\n\n"
-        f"🎯 TP1: {t['tp1']:.2f} "
-        f"{'✅' if t['hit_tp1'] else '⏳'}\n"
-        f"🎯 TP2: {t['tp2']:.2f} "
-        f"{'✅' if t['hit_tp2'] else '⏳'}\n"
-        f"🏆 TP3: {t['tp3']:.2f} "
-        f"{'✅' if t['hit_tp3'] else '⏳'}"
+        f"🎯 TP1: {t['tp1']:.2f} {'✅' if t['hit_tp1'] else '⏳'}\n"
+        f"🎯 TP2: {t['tp2']:.2f} {'✅' if t['hit_tp2'] else '⏳'}\n"
+        f"🏆 TP3: {t['tp3']:.2f} {'✅' if t['hit_tp3'] else '⏳'}"
     )
 
 
 def calculate_pips(trade, price):
-
     direction = 1 if trade["side"] == "BUY" else -1
-
     return round(
         (price - trade["entry"]) * direction / PIP_SIZE,
         1
@@ -634,7 +542,6 @@ def calculate_pips(trade, price):
 
 
 def close_trade(price, reason):
-
     global ACTIVE_TRADE
 
     if not ACTIVE_TRADE:
@@ -655,16 +562,13 @@ def close_trade(price, reason):
     }
 
     CLOSED_TRADES.append(result)
-
     ACTIVE_TRADE = None
-
     save_state()
 
     return result
 
 
 def closed_text(r):
-
     icon = "🟢" if r["pips"] >= 0 else "🔴"
 
     return (
@@ -679,7 +583,6 @@ def closed_text(r):
 
 
 async def trade_tracker(context):
-
     global ACTIVE_TRADE
 
     t = ACTIVE_TRADE
@@ -688,13 +591,7 @@ async def trade_tracker(context):
         return
 
     try:
-
-        df = await asyncio.to_thread(
-            get_candles,
-            "5m",
-            "5d"
-        )
-
+        df = await asyncio.to_thread(get_candles, "5m", "5d")
         candle = df.iloc[-1]
 
         candle_time = candle["time"].isoformat()
@@ -706,14 +603,11 @@ async def trade_tracker(context):
         low = float(candle["low"])
 
         if t["side"] == "BUY":
-
             stop_hit = low <= t["sl"]
             hit1 = high >= t["tp1"]
             hit2 = high >= t["tp2"]
             hit3 = high >= t["tp3"]
-
         else:
-
             stop_hit = high >= t["sl"]
             hit1 = low <= t["tp1"]
             hit2 = low <= t["tp2"]
@@ -721,31 +615,21 @@ async def trade_tracker(context):
 
         t["last_candle"] = candle_time
 
-        # Если SL и TP задеты в одной свече,
-        # считаем SL первым — консервативный расчёт.
-
         if stop_hit:
-
             record = close_trade(t["sl"], "STOP LOSS")
-
             if record:
                 await send_owner(
                     context,
-                    "🛑 STOP LOSS СРАБОТАЛ\n\n"
-                    + closed_text(record)
+                    "🛑 STOP LOSS СРАБОТАЛ\n\n" + closed_text(record)
                 )
-
             return
 
         for flag, hit, target in [
             ("hit_tp1", hit1, "tp1"),
             ("hit_tp2", hit2, "tp2")
         ]:
-
             if hit and not t[flag]:
-
                 t[flag] = True
-
                 save_state()
 
                 await send_owner(
@@ -756,9 +640,7 @@ async def trade_tracker(context):
                 )
 
         if hit3 and not t["hit_tp3"]:
-
             t["hit_tp3"] = True
-
             record = close_trade(t["tp3"], "TAKE PROFIT 3")
 
             if record:
@@ -767,7 +649,6 @@ async def trade_tracker(context):
                     "🏆 TAKE PROFIT 3 ДОСТИГНУТ!\n\n"
                     + closed_text(record)
                 )
-
             return
 
         save_state()
@@ -781,38 +662,27 @@ async def trade_tracker(context):
 # =====================================================
 
 def get_stats(days=None, month=False):
-
     now = datetime.now(timezone.utc)
-
     selected = []
 
     for trade in CLOSED_TRADES:
-
         try:
             date = datetime.fromisoformat(trade["closed_at"])
         except Exception:
             continue
 
         if month:
-
             if date.year == now.year and date.month == now.month:
                 selected.append(trade)
-
         elif days:
-
             if now - date <= timedelta(days=days):
                 selected.append(trade)
-
         else:
-
             selected.append(trade)
 
     total = len(selected)
-
     wins = sum(1 for t in selected if t["pips"] > 0)
-
     losses = sum(1 for t in selected if t["pips"] < 0)
-
     pips = sum(t["pips"] for t in selected)
 
     return {
@@ -825,7 +695,6 @@ def get_stats(days=None, month=False):
 
 
 def statistics_text():
-
     periods = [
         ("📅 СЕГОДНЯ", get_stats(days=1)),
         ("📆 7 ДНЕЙ", get_stats(days=7)),
@@ -840,7 +709,6 @@ def statistics_text():
     ]
 
     for name, s in periods:
-
         lines += [
             "",
             name,
@@ -865,20 +733,16 @@ def statistics_text():
 # =====================================================
 
 def get_news():
-
     if NEWS_CACHE["items"] and time.time() - NEWS_CACHE["time"] < 300:
         return NEWS_CACHE["items"]
 
     response = session.get(NEWS_URL, timeout=20)
-
     response.raise_for_status()
 
     raw = response.json()
-
     items = []
 
     for item in raw if isinstance(raw, list) else []:
-
         if str(item.get("country", "")).upper() != "USD":
             continue
 
@@ -886,7 +750,6 @@ def get_news():
             continue
 
         try:
-
             dt = datetime.fromisoformat(
                 str(item.get("date", "")).replace("Z", "+00:00")
             )
@@ -911,9 +774,7 @@ def get_news():
 
 
 def news_text():
-
     items = get_news()
-
     now = datetime.now(timezone.utc)
 
     upcoming = [
@@ -922,7 +783,6 @@ def news_text():
     ]
 
     if not upcoming:
-
         return (
             "🥇 GOLD AI PRO — PREMIUM NEWS\n"
             "━━━━━━━━━━━━━━━━━━\n"
@@ -935,15 +795,8 @@ def news_text():
     ]
 
     for x in sorted(upcoming, key=lambda a: a["time"])[:12]:
-
-        minutes = int(
-            (x["time"] - now).total_seconds() / 60
-        )
-
-        when = (
-            "УЖЕ ВЫШЛА" if minutes < 0
-            else f"через {minutes} мин."
-        )
+        minutes = int((x["time"] - now).total_seconds() / 60)
+        when = "УЖЕ ВЫШЛА" if minutes < 0 else f"через {minutes} мин."
 
         lines += [
             "",
@@ -954,11 +807,7 @@ def news_text():
             f"Предыдущее: {x['previous']}"
         ]
 
-    lines += [
-        "",
-        "⚠️ Новость — не торговый сигнал."
-    ]
-
+    lines += ["", "⚠️ Новость — не торговый сигнал."]
     return "\n".join(lines)
 
 
@@ -967,13 +816,10 @@ def news_text():
 # =====================================================
 
 def detect_impulse():
-
     df = get_candles("5m", "5d")
-
     d = df.iloc[:-1].copy()
 
     close = d["close"]
-
     previous = close.shift(1)
 
     tr = pd.concat([
@@ -983,13 +829,12 @@ def detect_impulse():
     ], axis=1).max(axis=1)
 
     atr = float(
-        tr.ewm(alpha=1/14, adjust=False).mean().iloc[-1]
+        tr.ewm(alpha=1 / 14, adjust=False).mean().iloc[-1]
     )
 
     x = df.iloc[-1]
 
     body = abs(float(x["close"]) - float(x["open"]))
-
     candle_range = float(x["high"]) - float(x["low"])
 
     if atr <= 0 or candle_range <= 0:
@@ -1018,7 +863,6 @@ def detect_impulse():
 
 
 def impulse_text(x):
-
     if not x:
         return "⚡ Сильный импульс сейчас не обнаружен."
 
@@ -1038,11 +882,9 @@ def impulse_text(x):
 # =====================================================
 
 async def cmd_id(update, context):
-
     user = update.effective_user
 
     if user:
-
         await update.effective_message.reply_text(
             f"Твой Telegram ID: {user.id}\n"
             f"ID владельца: {OWNER_TELEGRAM_ID}\n"
@@ -1051,7 +893,6 @@ async def cmd_id(update, context):
 
 
 async def cmd_start(update, context):
-
     if not await owner_only(update, context):
         return
 
@@ -1069,7 +910,6 @@ async def cmd_start(update, context):
 
 
 async def cmd_signal(update, context):
-
     if not await owner_only(update, context):
         return
 
@@ -1078,101 +918,70 @@ async def cmd_signal(update, context):
     )
 
     try:
-
         result = await asyncio.to_thread(analyze_market)
-
         answer = format_signal(result)
 
         if result["side"] in ("BUY", "SELL"):
-
             if create_trade(result):
-
                 answer += "\n\n✅ Сделка добавлена в сопровождение."
-
             else:
-
                 answer += "\n\n⚠️ Уже есть активная сделка."
 
         await msg.edit_text(answer)
 
     except Exception as e:
-
         log.exception("Ошибка анализа")
-
-        await msg.edit_text(
-            f"⚠️ Ошибка анализа:\n{str(e)[:400]}"
-        )
+        await msg.edit_text(f"⚠️ Ошибка анализа:\n{str(e)[:400]}")
 
 
 async def cmd_news(update, context):
-
     if not await owner_only(update, context):
         return
 
     try:
-
         answer = await asyncio.to_thread(news_text)
-
         await update.effective_message.reply_text(answer)
-
     except Exception as e:
-
         await update.effective_message.reply_text(
             f"⚠️ Новости временно недоступны:\n{str(e)[:300]}"
         )
 
 
 async def cmd_impulse(update, context):
-
     if not await owner_only(update, context):
         return
 
     try:
-
         result = await asyncio.to_thread(detect_impulse)
-
-        await update.effective_message.reply_text(
-            impulse_text(result)
-        )
-
+        await update.effective_message.reply_text(impulse_text(result))
     except Exception as e:
-
         await update.effective_message.reply_text(
             f"⚠️ Ошибка импульса: {str(e)[:300]}"
         )
 
 
 async def cmd_trade(update, context):
-
     if not await owner_only(update, context):
         return
 
-    await update.effective_message.reply_text(
-        trade_text()
-    )
+    await update.effective_message.reply_text(trade_text())
 
 
 async def cmd_stats(update, context):
-
     if not await owner_only(update, context):
         return
 
-    await update.effective_message.reply_text(
-        statistics_text()
-    )
+    await update.effective_message.reply_text(statistics_text())
 
 
 async def cmd_history(update, context):
-
     if not await owner_only(update, context):
         return
 
     if not CLOSED_TRADES:
-
         await update.effective_message.reply_text(
             "📭 История закрытых сделок пока пустая."
         )
-
         return
 
     lines = [
@@ -1181,7 +990,6 @@ async def cmd_history(update, context):
     ]
 
     for t in reversed(CLOSED_TRADES[-10:]):
-
         icon = "🟢" if t["pips"] >= 0 else "🔴"
 
         lines += [
@@ -1192,13 +1000,10 @@ async def cmd_history(update, context):
             f"Причина: {t['reason']}"
         ]
 
-    await update.effective_message.reply_text(
-        "\n".join(lines)
-    )
+    await update.effective_message.reply_text("\n".join(lines))
 
 
 async def cmd_status(update, context):
-
     if not await owner_only(update, context):
         return
 
@@ -1218,7 +1023,6 @@ async def cmd_status(update, context):
 
 
 async def cmd_auto_on(update, context):
-
     global AUTO_ENABLED
 
     if not await owner_only(update, context):
@@ -1227,13 +1031,10 @@ async def cmd_auto_on(update, context):
     AUTO_ENABLED = True
     save_state()
 
-    await update.effective_message.reply_text(
-        "🟢 АВТОМАТИКА ВКЛЮЧЕНА"
-    )
+    await update.effective_message.reply_text("🟢 АВТОМАТИКА ВКЛЮЧЕНА")
 
 
 async def cmd_auto_off(update, context):
-
     global AUTO_ENABLED
 
     if not await owner_only(update, context):
@@ -1249,7 +1050,6 @@ async def cmd_auto_off(update, context):
 
 
 async def cmd_help(update, context):
-
     if not await owner_only(update, context):
         return
 
@@ -1276,7 +1076,6 @@ async def cmd_help(update, context):
 # =====================================================
 
 async def menu_router(update, context):
-
     if not await owner_only(update, context):
         return
 
@@ -1306,17 +1105,12 @@ async def menu_router(update, context):
 # =====================================================
 
 async def auto_signal_job(context):
-
     global LAST_AUTO_KEY
 
-    if not AUTO_ENABLED:
-        return
-
-    if ACTIVE_TRADE is not None:
+    if not AUTO_ENABLED or ACTIVE_TRADE is not None:
         return
 
     try:
-
         result = await asyncio.to_thread(analyze_market)
 
         if result["side"] not in ("BUY", "SELL"):
@@ -1326,9 +1120,7 @@ async def auto_signal_job(context):
             return
 
         if create_trade(result):
-
             LAST_AUTO_KEY = result["key"]
-
             save_state()
 
             await send_owner(
@@ -1346,20 +1138,16 @@ async def auto_signal_job(context):
 # =====================================================
 
 async def news_impulse_job(context):
-
     global LAST_IMPULSE_KEY
 
     if not AUTO_ENABLED:
         return
 
     try:
-
         items = await asyncio.to_thread(get_news)
-
         now = datetime.now(timezone.utc)
 
         for item in items:
-
             minutes = (
                 item["time"] - now
             ).total_seconds() / 60
@@ -1367,11 +1155,7 @@ async def news_impulse_job(context):
             if not -5 <= minutes <= 30:
                 continue
 
-            key = (
-                item["title"]
-                + "|"
-                + item["time"].isoformat()
-            )
+            key = item["title"] + "|" + item["time"].isoformat()
 
             if key in LAST_NEWS_ALERTS:
                 continue
@@ -1395,19 +1179,13 @@ async def news_impulse_job(context):
         log.exception("Ошибка новостей")
 
     try:
-
         impulse = await asyncio.to_thread(detect_impulse)
 
         if impulse and impulse["key"] != LAST_IMPULSE_KEY:
-
             LAST_IMPULSE_KEY = impulse["key"]
-
             save_state()
 
-            await send_owner(
-                context,
-                impulse_text(impulse)
-            )
+            await send_owner(context, impulse_text(impulse))
 
     except Exception:
         log.exception("Ошибка импульса")
@@ -1418,7 +1196,6 @@ async def news_impulse_job(context):
 # =====================================================
 
 async def post_init(application):
-
     application.job_queue.run_repeating(
         auto_signal_job,
         interval=AUTO_SECONDS,
@@ -1445,7 +1222,6 @@ async def post_init(application):
 
 
 def main():
-
     if not BOT_TOKEN:
         raise RuntimeError(
             "BOT_TOKEN отсутствует в Render Environment"
@@ -1460,53 +1236,18 @@ def main():
         .build()
     )
 
-    application.add_handler(
-        CommandHandler("id", cmd_id)
-    )
-
-    application.add_handler(
-        CommandHandler("start", cmd_start)
-    )
-
-    application.add_handler(
-        CommandHandler("signal", cmd_signal)
-    )
-
-    application.add_handler(
-        CommandHandler("news", cmd_news)
-    )
-
-    application.add_handler(
-        CommandHandler("impulse", cmd_impulse)
-    )
-
-    application.add_handler(
-        CommandHandler("trade", cmd_trade)
-    )
-
-    application.add_handler(
-        CommandHandler("stats", cmd_stats)
-    )
-
-    application.add_handler(
-        CommandHandler("history", cmd_history)
-    )
-
-    application.add_handler(
-        CommandHandler("status", cmd_status)
-    )
-
-    application.add_handler(
-        CommandHandler("auto_on", cmd_auto_on)
-    )
-
-    application.add_handler(
-        CommandHandler("auto_off", cmd_auto_off)
-    )
-
-    application.add_handler(
-        CommandHandler("help", cmd_help)
-    )
+    application.add_handler(CommandHandler("id", cmd_id))
+    application.add_handler(CommandHandler("start", cmd_start))
+    application.add_handler(CommandHandler("signal", cmd_signal))
+    application.add_handler(CommandHandler("news", cmd_news))
+    application.add_handler(CommandHandler("impulse", cmd_impulse))
+    application.add_handler(CommandHandler("trade", cmd_trade))
+    application.add_handler(CommandHandler("stats", cmd_stats))
+    application.add_handler(CommandHandler("history", cmd_history))
+    application.add_handler(CommandHandler("status", cmd_status))
+    application.add_handler(CommandHandler("auto_on", cmd_auto_on))
+    application.add_handler(CommandHandler("auto_off", cmd_auto_off))
+    application.add_handler(CommandHandler("help", cmd_help))
 
     application.add_handler(
         MessageHandler(
