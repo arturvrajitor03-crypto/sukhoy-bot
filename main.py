@@ -12,9 +12,9 @@ from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes
 
 # =====================================================
-# GOLD AI PRO 3.0
-# Источник: Yahoo Finance GC=F
-# Это фьючерсный ориентир, не точная цена брокера XAUUSD
+# GOLD AI PRO 4.0
+# BUY / SELL + NEWS + BIG IMPULSE
+# Автоматическое отслеживание TP1 / TP2 / TP3 / SL
 # =====================================================
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
@@ -22,6 +22,9 @@ SYMBOL = os.getenv("YAHOO_SYMBOL", "GC=F").strip() or "GC=F"
 
 AUTO_SECONDS = 900
 NEWS_SECONDS = 300
+TRACK_SECONDS = 60
+
+MAX_TRACK_CANDLE_AGE = 15
 
 NEWS_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 
@@ -35,6 +38,8 @@ LAST_AUTO_KEY = None
 LAST_IMPULSE_KEY = None
 LAST_NEWS_ALERTS = set()
 
+ACTIVE_TRADE = None
+
 MIN_TOTAL_SCORE = 14
 
 # ---------------- ЛОГИ ----------------
@@ -44,7 +49,6 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s"
 )
 
-# Не показываем URL Telegram API с токеном в INFO-логах
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("telegram").setLevel(logging.WARNING)
 logging.getLogger("telegram.ext").setLevel(logging.WARNING)
@@ -71,8 +75,10 @@ def read_json(path, default):
 
 def write_json(path, data):
     temp = path + ".tmp"
+
     with open(temp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
+
     os.replace(temp, path)
 
 
@@ -97,25 +103,51 @@ def load_state():
     global LAST_AUTO_KEY
     global LAST_IMPULSE_KEY
     global LAST_NEWS_ALERTS
+    global ACTIVE_TRADE
 
     state = read_json(STATE_FILE, {})
 
     LAST_AUTO_KEY = state.get("last_auto_key")
     LAST_IMPULSE_KEY = state.get("last_impulse_key")
-    LAST_NEWS_ALERTS = set(state.get("last_news_alerts", []))
+
+    LAST_NEWS_ALERTS = set(
+        state.get("last_news_alerts", [])
+    )
+
+    ACTIVE_TRADE = state.get("active_trade")
 
 
 def save_state():
     write_json(STATE_FILE, {
         "last_auto_key": LAST_AUTO_KEY,
         "last_impulse_key": LAST_IMPULSE_KEY,
-        "last_news_alerts": list(LAST_NEWS_ALERTS)[-300:]
+        "last_news_alerts": list(LAST_NEWS_ALERTS)[-300:],
+        "active_trade": ACTIVE_TRADE
     })
+
+
+# ---------------- ОТПРАВКА СООБЩЕНИЙ ----------------
+
+async def send_to_subscribers(context, message):
+
+    for chat_id in subscribers():
+
+        try:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=message
+            )
+
+        except Exception:
+            log.exception(
+                "Ошибка отправки сообщения пользователю"
+            )
 
 
 # ---------------- СВЕЧИ ----------------
 
 def candles(interval, period, cache_seconds=45):
+
     key = (interval, period)
     now = time.time()
 
@@ -130,6 +162,7 @@ def candles(interval, period, cache_seconds=45):
     )
 
     try:
+
         response = http.get(
             url,
             params={
@@ -320,24 +353,25 @@ def evaluate(raw):
     ]
 
     for condition, positive, negative in checks:
+
         score += 1 if condition else -1
+
         reasons.append(
             positive if condition else negative
         )
 
     if x.rsi >= 53:
+
         score += 1
-        reasons.append(
-            f"RSI {x.rsi:.1f}: вверх"
-        )
+        reasons.append(f"RSI {x.rsi:.1f}: вверх")
 
     elif x.rsi <= 47:
+
         score -= 1
-        reasons.append(
-            f"RSI {x.rsi:.1f}: вниз"
-        )
+        reasons.append(f"RSI {x.rsi:.1f}: вниз")
 
     else:
+
         reasons.append(
             f"RSI {x.rsi:.1f}: нейтральный"
         )
@@ -345,14 +379,17 @@ def evaluate(raw):
     previous20 = d.iloc[-21:-1]
 
     if x.close > previous20["high"].max():
+
         score += 1
         reasons.append("Пробой максимума 20 свечей")
 
     elif x.close < previous20["low"].min():
+
         score -= 1
         reasons.append("Пробой минимума 20 свечей")
 
     else:
+
         reasons.append("Цена внутри диапазона")
 
     return {
@@ -395,6 +432,7 @@ def analyze_market():
         and h1["score"] >= 0
         and h4["score"] >= -1
     ):
+
         side = "BUY"
 
     elif (
@@ -404,6 +442,7 @@ def analyze_market():
         and h1["score"] <= 0
         and h4["score"] <= 1
     ):
+
         side = "SELL"
 
     latest = max(
@@ -456,81 +495,275 @@ def analyze_market():
         "tp2": tp2,
         "tp3": tp3,
         "age": age,
-        "key": (
-            f"{side}-{m15['time']}-{m5['time']}"
-        ),
+        "key": f"{side}-{m15['time']}-{m5['time']}",
         "now": datetime.now(
             timezone.utc
         ).strftime("%Y-%m-%d %H:%M UTC")
     }
 
 
-# ---------------- СИГНАЛ ----------------
+# ---------------- ТОРГОВЫЙ СИГНАЛ ----------------
 
 def format_signal(x):
 
-    f = x["frames"]
+    if x["side"] == "BUY":
+        title = "🟢 BUY — ПОКУПКА"
 
-    titles = {
-        "BUY": "🟢 BUY — ПОКУПКА",
-        "SELL": "🔴 SELL — ПРОДАЖА",
-        "WAIT": "🟡 WAIT — ЖДАТЬ"
-    }
+    elif x["side"] == "SELL":
+        title = "🔴 SELL — ПРОДАЖА"
+
+    else:
+        title = "🟡 WAIT — ОЖИДАНИЕ"
 
     lines = [
-        "🥇 GOLD AI PRO 3.0",
-        titles[x["side"]],
+        "🥇 GOLD AI PRO 4.0",
+        title,
         "━━━━━━━━━━━━━━━━━━",
-        "Данные: GC=F / Yahoo Finance",
-        f"Время: {x['now']}",
-        f"Свежесть свечи: {x['age']} мин.",
-        "",
-        f"M5:  {f['M5']['score']:+d}/6 | RSI {f['M5']['rsi']:.1f}",
-        f"M15: {f['M15']['score']:+d}/6 | RSI {f['M15']['rsi']:.1f}",
-        f"H1:  {f['H1']['score']:+d}/6 | RSI {f['H1']['rsi']:.1f}",
-        f"H4:  {f['H4']['score']:+d}/6 | RSI {f['H4']['rsi']:.1f}",
-        f"Общий балл: {x['total']:+.1f}",
-        f"Цена GC=F: {x['entry']:.2f}"
+        f"💰 Вход: {x['entry']:.2f}"
     ]
 
     if x["side"] in ("BUY", "SELL"):
 
         lines += [
             "",
-            "📍 ТОРГОВЫЙ ПЛАН",
-            f"Вход: {x['entry']:.2f}",
-            f"🛑 SL: {x['sl']:.2f}",
+            f"🛑 STOP LOSS: {x['sl']:.2f}",
             f"🎯 TP1: {x['tp1']:.2f}",
             f"🎯 TP2: {x['tp2']:.2f}",
-            f"🎯 TP3: {x['tp3']:.2f}"
+            f"🏆 TP3: {x['tp3']:.2f}",
+            "",
+            f"📊 Сила сигнала: {x['total']:+.1f}",
+            f"⏱ Свежесть свечи: {x['age']} мин.",
+            "",
+            "⏳ Ожидание результата сделки."
         ]
 
     else:
 
         lines += [
             "",
-            "Подтверждения недостаточно.",
-            "Не входить — ждать."
+            "⏳ Подтверждения нет.",
+            "❌ Не входить — ждать."
         ]
 
     lines += [
         "",
-        "📊 ПРИЧИНЫ M15:"
-    ]
-
-    lines += [
-        "• " + reason
-        for reason in f["M15"]["reasons"]
-    ]
-
-    lines += [
-        "",
-        "⚠️ GC=F — фьючерсный ориентир, не точная цена XAUUSD брокера.",
-        "Сверяй цену и спред в MT5.",
-        "Сигнал не гарантирует прибыль."
+        "⚠️ GC=F — фьючерсный ориентир.",
+        "Сверяй котировку XAUUSD в MT5."
     ]
 
     return "\n".join(lines)
+
+
+# ---------------- СОЗДАНИЕ АКТИВНОЙ СДЕЛКИ ----------------
+
+def create_active_trade(result):
+
+    global ACTIVE_TRADE
+
+    if result["side"] not in ("BUY", "SELL"):
+        return False
+
+    if ACTIVE_TRADE is not None:
+        return False
+
+    ACTIVE_TRADE = {
+        "side": result["side"],
+        "entry": result["entry"],
+        "sl": result["sl"],
+        "tp1": result["tp1"],
+        "tp2": result["tp2"],
+        "tp3": result["tp3"],
+
+        "hit_tp1": False,
+        "hit_tp2": False,
+        "hit_tp3": False,
+        "hit_sl": False,
+
+        "last_checked_candle": None,
+        "created_at": datetime.now(
+            timezone.utc
+        ).isoformat(),
+
+        "signal_key": result["key"]
+    }
+
+    save_state()
+
+    return True
+
+
+# ---------------- ПРОГРЕСС СДЕЛКИ ----------------
+
+def trade_progress(trade):
+
+    tp1 = "✅" if trade["hit_tp1"] else "⏳"
+    tp2 = "✅" if trade["hit_tp2"] else "⏳"
+    tp3 = "✅" if trade["hit_tp3"] else "⏳"
+
+    sl = "❌ СРАБОТАЛ" if trade["hit_sl"] else "🛡️ АКТИВЕН"
+
+    return (
+        "🥇 GOLD AI PRO — СОПРОВОЖДЕНИЕ\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"Направление: {trade['side']}\n"
+        f"💰 Вход: {trade['entry']:.2f}\n\n"
+        f"🛑 SL: {trade['sl']:.2f} — {sl}\n\n"
+        f"🎯 TP1: {trade['tp1']:.2f} — {tp1}\n"
+        f"🎯 TP2: {trade['tp2']:.2f} — {tp2}\n"
+        f"🏆 TP3: {trade['tp3']:.2f} — {tp3}"
+    )
+
+
+# ---------------- ПРОВЕРКА TP И SL ----------------
+
+async def trade_tracker_job(context: ContextTypes.DEFAULT_TYPE):
+
+    global ACTIVE_TRADE
+
+    trade = ACTIVE_TRADE
+
+    if not trade:
+        return
+
+    try:
+
+        df = await asyncio.to_thread(
+            candles,
+            "5m",
+            "5d",
+            20
+        )
+
+        if df.empty:
+            return
+
+        candle = df.iloc[-1]
+
+        candle_time = candle["time"].isoformat()
+
+        # Не проверяем одну свечу повторно
+        if candle_time == trade.get("last_checked_candle"):
+            return
+
+        candle_age = (
+            datetime.now(timezone.utc)
+            - candle["time"].to_pydatetime()
+        ).total_seconds() / 60
+
+        if candle_age > MAX_TRACK_CANDLE_AGE:
+            log.warning(
+                "Старая свеча — отслеживание временно пропущено"
+            )
+            return
+
+        high = float(candle["high"])
+        low = float(candle["low"])
+
+        side = trade["side"]
+
+        if side == "BUY":
+
+            stop_hit = low <= trade["sl"]
+
+            tp1_hit = high >= trade["tp1"]
+            tp2_hit = high >= trade["tp2"]
+            tp3_hit = high >= trade["tp3"]
+
+        else:
+
+            stop_hit = high >= trade["sl"]
+
+            tp1_hit = low <= trade["tp1"]
+            tp2_hit = low <= trade["tp2"]
+            tp3_hit = low <= trade["tp3"]
+
+        trade["last_checked_candle"] = candle_time
+
+        # Если в одной свече задеты SL и TP,
+        # выбираем консервативный вариант — SL первым.
+        if stop_hit:
+
+            trade["hit_sl"] = True
+
+            save_state()
+
+            message = (
+                "🛑 STOP LOSS — GOLD AI PRO\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                "🔴 STOP LOSS ДОСТИГНУТ\n\n"
+                f"Направление: {side}\n"
+                f"💰 Вход: {trade['entry']:.2f}\n"
+                f"🛑 SL: {trade['sl']:.2f}\n\n"
+                f"{trade_progress(trade)}\n\n"
+                "❌ Сделка завершена по стопу."
+            )
+
+            await send_to_subscribers(
+                context,
+                message
+            )
+
+            ACTIVE_TRADE = None
+            save_state()
+
+            return
+
+        # TP1
+        if tp1_hit and not trade["hit_tp1"]:
+
+            trade["hit_tp1"] = True
+            save_state()
+
+            await send_to_subscribers(
+                context,
+                "🎯 TP1 ДОСТИГНУТ! ✅\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                f"💰 Цена цели: {trade['tp1']:.2f}\n\n"
+                f"{trade_progress(trade)}"
+            )
+
+        # TP2
+        if tp2_hit and not trade["hit_tp2"]:
+
+            trade["hit_tp2"] = True
+            save_state()
+
+            await send_to_subscribers(
+                context,
+                "🎯 TP2 ДОСТИГНУТ! ✅\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                f"💰 Цена цели: {trade['tp2']:.2f}\n\n"
+                f"{trade_progress(trade)}"
+            )
+
+        # TP3
+        if tp3_hit and not trade["hit_tp3"]:
+
+            trade["hit_tp3"] = True
+            save_state()
+
+            await send_to_subscribers(
+                context,
+                "🏆 TP3 ДОСТИГНУТ! ✅\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                f"💰 Цена цели: {trade['tp3']:.2f}\n\n"
+                f"{trade_progress(trade)}\n\n"
+                "🥇 ВСЕ ТРИ ЦЕЛИ ДОСТИГНУТЫ!\n"
+                "✅ Сделка завершена."
+            )
+
+            ACTIVE_TRADE = None
+            save_state()
+
+            return
+
+        save_state()
+
+    except Exception:
+
+        log.exception(
+            "Ошибка отслеживания TP/SL"
+        )
 
 
 # ---------------- НОВОСТИ ----------------
@@ -572,6 +805,7 @@ def economic_news():
             continue
 
         try:
+
             dt = datetime.fromisoformat(
                 str(date_text).replace("Z", "+00:00")
             )
@@ -614,14 +848,15 @@ def format_news():
     ]
 
     if not upcoming:
+
         return (
-            "🗓 ВАЖНЫЕ НОВОСТИ USD\n\n"
-            "На ближайшие 24 часа важных событий "
-            "в календаре не найдено."
+            "📰 GOLD AI PRO — НОВОСТИ\n\n"
+            "На ближайшие 24 часа важных новостей "
+            "USD не найдено."
         )
 
     lines = [
-        "🗓 ВАЖНЫЕ НОВОСТИ США",
+        "📰 GOLD AI PRO — НОВОСТИ",
         "━━━━━━━━━━━━━━━━━━"
     ]
 
@@ -646,15 +881,14 @@ def format_news():
             )
 
         lines.append(
-            f"\n🔔 {item['title']}\n"
-            f"Время: {when}\n"
+            f"\n🇺🇸 {item['title']}\n"
+            f"⏰ {when}\n"
             f"Прогноз: {item['forecast']}\n"
             f"Предыдущее: {item['previous']}"
         )
 
     lines.append(
-        "\n⚠️ Новость не означает BUY или SELL. "
-        "Жди реакции цены."
+        "\n⚠️ Новость — не торговый сигнал."
     )
 
     return "\n".join(lines)
@@ -733,14 +967,15 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     save_subscribers(current)
 
     await update.message.reply_text(
-        "🥇 GOLD AI PRO 3.0 АКТИВЕН\n\n"
-        "/signal — анализ золота\n"
+        "🥇 GOLD AI PRO 4.0 АКТИВЕН\n\n"
+        "/signal — торговый анализ\n"
         "/status — статус бота\n"
-        "/auto_on — включить авто-сигналы\n"
-        "/auto_off — выключить авто-сигналы\n"
+        "/trade — состояние активной сделки\n"
+        "/auto_on — включить сообщения\n"
+        "/auto_off — выключить сообщения\n"
         "/news — новости USD\n"
         "/help — помощь\n\n"
-        "Ты добавлен в список получателей сообщений."
+        "Ты добавлен в список получателей."
     )
 
 
@@ -751,13 +986,32 @@ async def signal_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
     try:
+
         result = await asyncio.to_thread(
             analyze_market
         )
 
-        await msg.edit_text(
-            format_signal(result)
-        )
+        message = format_signal(result)
+
+        if result["side"] in ("BUY", "SELL"):
+
+            if ACTIVE_TRADE is None:
+
+                create_active_trade(result)
+
+                message += (
+                    "\n\n✅ СДЕЛКА ДОБАВЛЕНА "
+                    "В АВТОМАТИЧЕСКОЕ СОПРОВОЖДЕНИЕ."
+                )
+
+            else:
+
+                message += (
+                    "\n\n⚠️ Уже есть активная сделка. "
+                    "Новая сделка не добавлена."
+                )
+
+        await msg.edit_text(message)
 
     except Exception as exc:
 
@@ -771,6 +1025,7 @@ async def signal_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def news_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
+
         text = await asyncio.to_thread(
             format_news
         )
@@ -784,10 +1039,31 @@ async def news_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
 
-async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def trade_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
+    if ACTIVE_TRADE is None:
+
+        await update.message.reply_text(
+            "📭 Сейчас нет активной сделки."
+        )
+
+        return
 
     await update.message.reply_text(
-        "🥇 GOLD AI PRO 3.0\n\n"
+        trade_progress(ACTIVE_TRADE)
+    )
+
+
+async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
+    trade_status = (
+        "Активная сделка есть"
+        if ACTIVE_TRADE
+        else "Активной сделки нет"
+    )
+
+    await update.message.reply_text(
+        "🥇 GOLD AI PRO 4.0\n\n"
         "Статус: работает\n"
         "Режим: Telegram polling\n"
         f"Инструмент: {SYMBOL}\n"
@@ -795,8 +1071,10 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Индикаторы: EMA, RSI, MACD, ATR\n"
         "Новости: USD High Impact\n"
         "Импульсы: M5\n"
+        "Отслеживание: TP1 / TP2 / TP3 / SL\n"
+        f"Сделка: {trade_status}\n"
         f"Подписчиков: {len(subscribers())}\n\n"
-        "GC=F — фьючерсный ориентир, не котировка брокера."
+        "GC=F — фьючерсный ориентир."
     )
 
 
@@ -825,17 +1103,19 @@ async def auto_off(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text(
-        "🥇 GOLD AI PRO — ПОМОЩЬ\n\n"
+        "🥇 GOLD AI PRO 4.0\n\n"
         "/start — запуск и подписка\n"
-        "/signal — анализ сейчас\n"
-        "/status — статус\n"
-        "/auto_on — включить сигналы\n"
-        "/auto_off — выключить сигналы\n"
-        "/news — календарь новостей\n\n"
-        "СООБЩЕНИЯ ОТДЕЛЬНО:\n"
-        "🟢 BUY/SELL — торговый сигнал\n"
-        "🗓 NEWS — важная новость\n"
-        "⚡ BIG IMPULSE — сильное движение\n\n"
+        "/signal — анализ золота\n"
+        "/status — статус бота\n"
+        "/trade — состояние сделки\n"
+        "/auto_on — включить сообщения\n"
+        "/auto_off — выключить сообщения\n"
+        "/news — новости USD\n\n"
+        "🟢 BUY / 🔴 SELL — сигналы\n"
+        "📰 NEWS — важные новости\n"
+        "⚡ BIG IMPULSE — сильное движение\n"
+        "🎯 TP1 / TP2 / 🏆 TP3 — цели\n"
+        "🛑 SL — стоп-лосс\n\n"
         "Сигналы не гарантируют прибыль."
     )
 
@@ -845,10 +1125,15 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def auto_signal_job(context: ContextTypes.DEFAULT_TYPE):
 
     global LAST_AUTO_KEY
+    global ACTIVE_TRADE
 
     chats = subscribers()
 
     if not chats:
+        return
+
+    # Не создаём новую сделку, пока старая активна
+    if ACTIVE_TRADE is not None:
         return
 
     try:
@@ -864,24 +1149,26 @@ async def auto_signal_job(context: ContextTypes.DEFAULT_TYPE):
             return
 
         LAST_AUTO_KEY = result["key"]
+
+        if not create_active_trade(result):
+            save_state()
+            return
+
         save_state()
 
-        message = format_signal(result)
+        message = (
+            format_signal(result)
+            + "\n\n"
+            "✅ СДЕЛКА ДОБАВЛЕНА В СОПРОВОЖДЕНИЕ."
+        )
 
-        for chat_id in chats:
-
-            try:
-                await context.bot.send_message(
-                    chat_id=chat_id,
-                    text=message
-                )
-
-            except Exception:
-                log.exception(
-                    "Ошибка отправки сигнала"
-                )
+        await send_to_subscribers(
+            context,
+            message
+        )
 
     except Exception:
+
         log.exception(
             "Ошибка автоматического анализа"
         )
@@ -892,13 +1179,14 @@ async def auto_signal_job(context: ContextTypes.DEFAULT_TYPE):
 async def news_impulse_job(context: ContextTypes.DEFAULT_TYPE):
 
     global LAST_IMPULSE_KEY
+    global LAST_NEWS_ALERTS
 
     chats = subscribers()
 
     if not chats:
         return
 
-    # ВАЖНЫЕ НОВОСТИ USD
+    # НОВОСТИ USD
     try:
 
         items = await asyncio.to_thread(
@@ -933,29 +1221,22 @@ async def news_impulse_job(context: ContextTypes.DEFAULT_TYPE):
             )
 
             message = (
-                "🚨 ВАЖНАЯ НОВОСТЬ USD\n"
+                "📰 GOLD AI PRO — НОВОСТИ\n"
                 "━━━━━━━━━━━━━━━━━━\n"
-                f"📢 {item['title']}\n"
-                f"Время: {item['time'].strftime('%H:%M UTC')}\n"
+                f"🇺🇸 {item['title']}\n"
+                f"⏰ {item['time'].strftime('%H:%M UTC')}\n"
                 f"Статус: {when}\n\n"
                 "⚠️ Возможна высокая волатильность золота.\n"
-                "Не угадывай направление — жди реакции цены."
+                "Жди реакции цены."
             )
 
-            for chat_id in chats:
-
-                try:
-                    await context.bot.send_message(
-                        chat_id=chat_id,
-                        text=message
-                    )
-
-                except Exception:
-                    log.exception(
-                        "Ошибка отправки новости"
-                    )
+            await send_to_subscribers(
+                context,
+                message
+            )
 
         if len(LAST_NEWS_ALERTS) > 300:
+
             LAST_NEWS_ALERTS = set(
                 list(LAST_NEWS_ALERTS)[-150:]
             )
@@ -963,11 +1244,12 @@ async def news_impulse_job(context: ContextTypes.DEFAULT_TYPE):
         save_state()
 
     except Exception:
+
         log.exception(
             "Ошибка календаря новостей"
         )
 
-    # БОЛЬШОЙ ИМПУЛЬС
+    # СИЛЬНЫЙ ИМПУЛЬС
     try:
 
         impulse = await asyncio.to_thread(
@@ -983,34 +1265,24 @@ async def news_impulse_job(context: ContextTypes.DEFAULT_TYPE):
             save_state()
 
             message = (
-                f"⚡ БОЛЬШОЙ ИМПУЛЬС {impulse['direction']}\n"
+                "⚡ GOLD AI PRO — СИЛЬНЫЙ ИМПУЛЬС\n"
                 "━━━━━━━━━━━━━━━━━━\n"
-                f"Инструмент: {SYMBOL}\n"
-                f"Цена: {impulse['open']:.2f} → "
+                f"Направление: {impulse['direction']}\n"
+                f"💰 Цена: {impulse['open']:.2f} → "
                 f"{impulse['close']:.2f}\n"
-                f"Диапазон: {impulse['range_atr']:.1f} ATR\n"
-                f"Тело: {impulse['body_atr']:.1f} ATR\n"
-                f"Свеча: {impulse['time']}\n\n"
-                "⚠️ Это обнаружение сильного движения, "
-                "а не прогноз продолжения.\n"
-                "Не входи вслед за длинной свечой "
-                "без отката и подтверждения."
+                f"📊 Диапазон: {impulse['range_atr']:.1f} ATR\n"
+                f"⚡ Тело: {impulse['body_atr']:.1f} ATR\n\n"
+                "⚠️ Это сильное движение, "
+                "а не команда BUY или SELL."
             )
 
-            for chat_id in chats:
-
-                try:
-                    await context.bot.send_message(
-                        chat_id=chat_id,
-                        text=message
-                    )
-
-                except Exception:
-                    log.exception(
-                        "Ошибка отправки импульса"
-                    )
+            await send_to_subscribers(
+                context,
+                message
+            )
 
     except Exception:
+
         log.exception(
             "Ошибка проверки импульса"
         )
@@ -1034,7 +1306,15 @@ async def post_init(application: Application):
         name="gold_news_impulse"
     )
 
-    log.info("GOLD AI PRO 3.0 запущен")
+    application.job_queue.run_repeating(
+        trade_tracker_job,
+        interval=TRACK_SECONDS,
+        first=120,
+        name="gold_trade_tracker"
+    )
+
+    log.info("GOLD AI PRO 4.0 запущен")
+    log.info("Автоматическое сопровождение TP/SL включено")
 
 
 # ---------------- MAIN ----------------
@@ -1042,6 +1322,7 @@ async def post_init(application: Application):
 def main():
 
     if not BOT_TOKEN:
+
         raise RuntimeError(
             "Добавь BOT_TOKEN в Render Environment"
         )
@@ -1065,6 +1346,10 @@ def main():
 
     application.add_handler(
         CommandHandler("status", status_command)
+    )
+
+    application.add_handler(
+        CommandHandler("trade", trade_command)
     )
 
     application.add_handler(
