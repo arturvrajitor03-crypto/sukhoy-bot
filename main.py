@@ -1,14 +1,12 @@
 
 import os
-import time
 import asyncio
 import logging
-import threading
-from datetime import datetime, timezone, timedelta
+import sqlite3
+from datetime import datetime, timezone
 
 import requests
 import pandas as pd
-from flask import Flask, jsonify
 from telegram import Update
 from telegram.ext import (
     Application,
@@ -16,480 +14,261 @@ from telegram.ext import (
     ContextTypes,
 )
 
-# ==========================================================
-# 🔴 9241841874:AAEzhDrKaYVetMgcyRjq3ywK2YQS0RaRib4
-# ==========================================================
-BOT_TOKEN = "9241841874:AAEzhDrKaYVetMgcyRjq3ywK2YQS0RaRib4"
+# ==========================================
+# НАСТРОЙКИ — КЛЮЧИ ДОБАВИТЬ В RENDER
+# ==========================================
 
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+API_KEY = os.getenv("TWELVE_DATA_API_KEY", "").strip()
 
-# ==========================================================
-# 🔵 4319b6cc183c4ce888097d28e3b50f90
-# ==========================================================
-API_KEY = "4319b6cc183c4ce888097d28e3b50f90"
+CHANNEL_IDS = [
+    x.strip() for x in os.getenv("CHANNEL_IDS", "").split(",") if x.strip()
+]
 
-
-# ==========================================================
-# 🟢 8131803573
-# 
-# ==========================================================
-ADMIN_ID = "8131803573"
-
-
-# ==========================================================
-# 🟣 4. ДОПОЛНИТЕЛЬНЫЕ КАНАЛЫ
-# Сейчас оставить пустым.
-# Позже сюда можно добавить ID двух каналов.
-# Например: ["-1001234567890", "-1009876543210"]
-# ==========================================================
-CHANNEL_IDS = []
-
-
-# ==========================================================
-# ОСНОВНЫЕ НАСТРОЙКИ
-# ==========================================================
 SYMBOL = "XAU/USD"
-
-TIMEFRAMES = {
-    "5min": "M5",
-    "15min": "M15",
-    "1h": "H1",
-}
-
-SCAN_SECONDS = 60
-SIGNAL_COOLDOWN = 1200
-ATR_MULTIPLIER = 1.5
+SCAN_SECONDS = 90
+COOLDOWN_MINUTES = 45
+DB_PATH = os.getenv("DB_PATH", "gold_sniper.db")
 
 logging.basicConfig(
     format="%(asctime)s %(levelname)s %(message)s",
-    level=logging.INFO,
+    level=logging.INFO
 )
+logger = logging.getLogger("GOLD_SNIPER")
 
-logger = logging.getLogger(__name__)
-
-app = Flask(__name__)
-
-cache = {}
-active_trade = None
-last_signal_time = 0
-last_m5_bar = None
-
-confirmed_trend = None
-candidate_trend = None
-candidate_count = 0
+subscribers = set()
+last_signal_time = None
+last_signal = None
 
 
-# ==========================================================
-# ПРОВЕРКА НАСТРОЕК
-# ==========================================================
-def check_settings():
-    if not BOT_TOKEN or "ВСТАВЬ_" in BOT_TOKEN:
-        raise RuntimeError("Не вставлен токен Telegram")
+# ==========================================
+# БАЗА ДАННЫХ
+# ==========================================
 
-    if not API_KEY or "ВСТАВЬ_" in API_KEY:
-        raise RuntimeError("Не вставлен ключ Twelve Data")
-
-    if not ADMIN_ID or "ВСТАВЬ_" in ADMIN_ID:
-        raise RuntimeError("Не вставлен Telegram ID")
-
-    try:
-        int(ADMIN_ID)
-    except ValueError:
-        raise RuntimeError("Telegram ID должен быть числом")
-
-
-# ==========================================================
-# КТО ПОЛЬЗУЕТСЯ БОТОМ
-# ==========================================================
-def is_admin(update):
-    if not update.effective_user:
-        return False
-
-    return str(update.effective_user.id) == str(ADMIN_ID)
-
-
-async def admin_only(update):
-    if not is_admin(update):
-        if update.effective_message:
-            await update.effective_message.reply_text(
-                "⛔ Этот бот доступен только владельцу."
+def init_db():
+    with sqlite3.connect(DB_PATH) as db:
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS signals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                time TEXT,
+                direction TEXT,
+                entry REAL,
+                sl REAL,
+                tp1 REAL,
+                tp2 REAL,
+                tp3 REAL
             )
-        return False
-
-    return True
+        """)
 
 
-# ==========================================================
-# КУДА ОТПРАВЛЯТЬ СИГНАЛЫ
-# ==========================================================
-def get_destinations():
-    destinations = [str(ADMIN_ID)]
-
-    for channel_id in CHANNEL_IDS:
-        channel_id = str(channel_id)
-
-        if channel_id and channel_id not in destinations:
-            destinations.append(channel_id)
-
-    return destinations
+def save_signal(direction, entry, sl, tp1, tp2, tp3):
+    with sqlite3.connect(DB_PATH) as db:
+        db.execute("""
+            INSERT INTO signals
+            (time, direction, entry, sl, tp1, tp2, tp3)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (
+            datetime.now(timezone.utc).isoformat(),
+            direction, entry, sl, tp1, tp2, tp3
+        ))
 
 
-# ==========================================================
-# ПОЛУЧЕНИЕ СВЕЧЕЙ TWELVE DATA
-# ==========================================================
+def get_stats():
+    with sqlite3.connect(DB_PATH) as db:
+        count = db.execute(
+            "SELECT COUNT(*) FROM signals"
+        ).fetchone()[0]
+    return count
+
+
+# ==========================================
+# ПОЛУЧЕНИЕ ЦЕНЫ
+# ==========================================
+
 def get_candles(interval):
-    cache_key = (SYMBOL, interval)
-    now = time.time()
-
-    if cache_key in cache:
-        saved = cache[cache_key]
-
-        if now - saved["time"] < 55:
-            return saved["data"].copy()
-
     url = "https://api.twelvedata.com/time_series"
 
     params = {
         "symbol": SYMBOL,
         "interval": interval,
-        "outputsize": 250,
+        "outputsize": 180,
         "apikey": API_KEY,
-        "timezone": "UTC",
+        "format": "JSON"
     }
 
-    response = requests.get(
-        url,
-        params=params,
-        timeout=20,
-    )
-
+    response = requests.get(url, params=params, timeout=20)
     response.raise_for_status()
-    result = response.json()
+    data = response.json()
 
-    if "values" not in result:
-        message = result.get("message", str(result))
-        raise RuntimeError("Twelve Data: " + message)
+    if "values" not in data:
+        raise ValueError(data.get("message", "Нет данных от Twelve Data"))
 
-    df = pd.DataFrame(result["values"])
+    df = pd.DataFrame(data["values"])
 
-    for column in ["open", "high", "low", "close"]:
-        df[column] = pd.to_numeric(
-            df[column],
-            errors="coerce",
-        )
+    for col in ["open", "high", "low", "close"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
 
-    df["datetime"] = pd.to_datetime(
-        df["datetime"],
-        utc=True,
-        errors="coerce",
-    )
+    df["datetime"] = pd.to_datetime(df["datetime"])
+    df = df.sort_values("datetime").dropna()
 
-    df = (
-        df.dropna()
-        .sort_values("datetime")
-        .reset_index(drop=True)
-    )
+    # Последняя свеча может быть ещё открыта.
+    # Используем только завершённые свечи.
+    if len(df) < 3:
+        raise ValueError("Недостаточно свечей")
 
-    if len(df) < 205:
-        raise RuntimeError(
-            "Недостаточно свечей. Получено: " + str(len(df))
-        )
-
-    cache[cache_key] = {
-        "time": now,
-        "data": df,
-    }
-
-    return df.copy()
+    return df.iloc[:-1].reset_index(drop=True)
 
 
-# ==========================================================
-# ОСТАВЛЯЕМ ТОЛЬКО ЗАКРЫТЫЕ СВЕЧИ
-# ==========================================================
-def closed_candles(df, interval):
-    minutes = {
-        "5min": 5,
-        "15min": 15,
-        "1h": 60,
-    }[interval]
-
-    now = datetime.now(timezone.utc) - timedelta(seconds=5)
-
-    result = df[
-        df["datetime"] + timedelta(minutes=minutes) <= now
-    ].copy()
-
-    if len(result) < 205:
-        raise RuntimeError(
-            "Недостаточно закрытых свечей"
-        )
-
-    return result.reset_index(drop=True)
-
-
-# ==========================================================
+# ==========================================
 # ИНДИКАТОРЫ
-# ==========================================================
+# ==========================================
+
 def add_indicators(df):
     df = df.copy()
 
-    # EMA
-    df["ema20"] = df["close"].ewm(span=20).mean()
-    df["ema50"] = df["close"].ewm(span=50).mean()
-    df["ema200"] = df["close"].ewm(span=200).mean()
+    close = df["close"]
+    high = df["high"]
+    low = df["low"]
 
-    # RSI
-    delta = df["close"].diff()
+    df["ema20"] = close.ewm(span=20, adjust=False).mean()
+    df["ema50"] = close.ewm(span=50, adjust=False).mean()
+    df["ema200"] = close.ewm(span=200, adjust=False).mean()
 
+    delta = close.diff()
     gain = delta.clip(lower=0)
     loss = -delta.clip(upper=0)
 
-    avg_gain = gain.ewm(
-        alpha=1 / 14,
-        adjust=False,
-    ).mean()
+    avg_gain = gain.ewm(alpha=1/14, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1/14, adjust=False).mean()
 
-    avg_loss = loss.ewm(
-        alpha=1 / 14,
-        adjust=False,
-    ).mean()
-
-    rs = avg_gain / avg_loss.replace(0, 0.000001)
-
+    rs = avg_gain / avg_loss.replace(0, float("nan"))
     df["rsi"] = 100 - (100 / (1 + rs))
+    df["rsi"] = df["rsi"].fillna(50)
 
-    # MACD
-    ema12 = df["close"].ewm(span=12).mean()
-    ema26 = df["close"].ewm(span=26).mean()
+    ema12 = close.ewm(span=12, adjust=False).mean()
+    ema26 = close.ewm(span=26, adjust=False).mean()
 
     df["macd"] = ema12 - ema26
-
-    df["macd_signal"] = (
-        df["macd"].ewm(span=9).mean()
-    )
-
-    # ATR
-    high_low = df["high"] - df["low"]
-
-    high_close = (
-        df["high"] - df["close"].shift()
-    ).abs()
-
-    low_close = (
-        df["low"] - df["close"].shift()
-    ).abs()
-
-    tr = pd.concat(
-        [high_low, high_close, low_close],
-        axis=1,
-    ).max(axis=1)
-
-    df["atr"] = tr.ewm(
-        span=14,
-        adjust=False,
+    df["macd_signal"] = df["macd"].ewm(
+        span=9, adjust=False
     ).mean()
 
-    # ADX и DI
-    up = df["high"].diff()
-    down = -df["low"].diff()
+    previous_close = close.shift(1)
 
-    plus_dm = up.where(
-        (up > down) & (up > 0),
-        0,
-    )
+    tr = pd.concat([
+        high - low,
+        (high - previous_close).abs(),
+        (low - previous_close).abs()
+    ], axis=1).max(axis=1)
 
-    minus_dm = down.where(
-        (down > up) & (down > 0),
-        0,
-    )
+    df["atr"] = tr.ewm(span=14, adjust=False).mean()
 
-    atr_safe = df["atr"].replace(0, 0.000001)
+    up = high.diff()
+    down = -low.diff()
 
-    plus_di = (
-        100 * plus_dm.ewm(span=14).mean()
-        / atr_safe
-    )
+    plus_dm = up.where((up > down) & (up > 0), 0)
+    minus_dm = down.where((down > up) & (down > 0), 0)
 
-    minus_di = (
-        100 * minus_dm.ewm(span=14).mean()
-        / atr_safe
-    )
+    atr14 = tr.ewm(alpha=1/14, adjust=False).mean()
 
-    dx = (
-        100 * (plus_di - minus_di).abs()
-        / (plus_di + minus_di).replace(0, 0.000001)
-    )
+    plus_di = 100 * plus_dm.ewm(
+        alpha=1/14, adjust=False
+    ).mean() / atr14
 
-    df["adx"] = dx.ewm(span=14).mean()
+    minus_di = 100 * minus_dm.ewm(
+        alpha=1/14, adjust=False
+    ).mean() / atr14
+
+    dx = 100 * (plus_di - minus_di).abs() / (
+        plus_di + minus_di
+    ).replace(0, float("nan"))
+
+    df["adx"] = dx.ewm(alpha=1/14, adjust=False).mean()
     df["plus_di"] = plus_di
     df["minus_di"] = minus_di
 
-    # Bollinger Bands
-    df["bb_mid"] = df["close"].rolling(20).mean()
-
-    bb_std = df["close"].rolling(20).std()
-
-    df["bb_upper"] = df["bb_mid"] + 2 * bb_std
-    df["bb_lower"] = df["bb_mid"] - 2 * bb_std
-
-    # Stochastic
-    low14 = df["low"].rolling(14).min()
-    high14 = df["high"].rolling(14).max()
-
-    df["stoch"] = (
-        100 * (df["close"] - low14)
-        / (high14 - low14).replace(0, 0.000001)
-    )
-
-    return df.dropna().reset_index(drop=True)
+    return df.dropna()
 
 
-# ==========================================================
-# АНАЛИЗ ОДНОГО ТАЙМФРЕЙМА
-# ==========================================================
-def analyze(df):
-    row = df.iloc[-1]
+# ==========================================
+# АНАЛИЗ ТРЁХ ТАЙМФРЕЙМОВ
+# ==========================================
 
-    score = 0
+def analyze_market():
+    m5 = add_indicators(get_candles("5min"))
+    m15 = add_indicators(get_candles("15min"))
+    h1 = add_indicators(get_candles("1h"))
 
-    # EMA
-    if row["ema20"] > row["ema50"] > row["ema200"]:
-        score += 2
+    a = m5.iloc[-1]
+    b = m15.iloc[-1]
+    c = h1.iloc[-1]
 
-    elif row["ema20"] < row["ema50"] < row["ema200"]:
-        score -= 2
+    buy_score = 0
+    sell_score = 0
 
-    # Цена относительно EMA20
-    if row["close"] > row["ema20"]:
-        score += 1
-    else:
-        score -= 1
+    # M5 — основной сигнал
+    if a.ema20 > a.ema50:
+        buy_score += 2
+    if a.ema20 < a.ema50:
+        sell_score += 2
 
-    # RSI
-    if row["rsi"] > 55:
-        score += 1
+    if a.ema50 > a.ema200:
+        buy_score += 1
+    if a.ema50 < a.ema200:
+        sell_score += 1
 
-    elif row["rsi"] < 45:
-        score -= 1
+    if a.macd > a.macd_signal:
+        buy_score += 1
+    if a.macd < a.macd_signal:
+        sell_score += 1
 
-    # MACD
-    if row["macd"] > row["macd_signal"]:
-        score += 1
-    else:
-        score -= 1
+    if 52 <= a.rsi <= 68:
+        buy_score += 1
+    if 32 <= a.rsi <= 48:
+        sell_score += 1
 
-    # ADX и DI
-    if row["adx"] > 20:
-        if row["plus_di"] > row["minus_di"]:
-            score += 1
-        else:
-            score -= 1
+    # Подтверждение M15
+    if b.ema20 > b.ema50:
+        buy_score += 2
+    if b.ema20 < b.ema50:
+        sell_score += 2
 
-    # Stochastic
-    if row["stoch"] > 55:
-        score += 1
+    # Подтверждение H1
+    if c.ema20 > c.ema50:
+        buy_score += 2
+    if c.ema20 < c.ema50:
+        sell_score += 2
 
-    elif row["stoch"] < 45:
-        score -= 1
+    # Сила тренда
+    if a.adx >= 18:
+        if a.plus_di > a.minus_di:
+            buy_score += 1
+        elif a.minus_di > a.plus_di:
+            sell_score += 1
 
-    # Bollinger Bands
-    if row["close"] > row["bb_upper"]:
-        score -= 1
+    entry = float(a.close)
+    atr = float(a.atr)
 
-    elif row["close"] < row["bb_lower"]:
-        score += 1
+    if atr <= 0:
+        return None
 
-    return {
-        "score": score,
-        "price": float(row["close"]),
-        "high": float(row["high"]),
-        "low": float(row["low"]),
-        "atr": float(row["atr"]),
-        "rsi": float(row["rsi"]),
-        "adx": float(row["adx"]),
-        "time": row["datetime"],
-    }
-
-
-# ==========================================================
-# АНАЛИЗ M5, M15, H1
-# ==========================================================
-def get_market():
-    market = {}
-
-    for interval, name in TIMEFRAMES.items():
-        candles = get_candles(interval)
-
-        candles = closed_candles(
-            candles,
-            interval,
-        )
-
-        indicators = add_indicators(candles)
-
-        market[name] = analyze(indicators)
-
-    return market
-
-
-# ==========================================================
-# ОПРЕДЕЛЕНИЕ ТРЕНДА
-# ==========================================================
-def trend_name(market):
-    m15 = market["M15"]["score"]
-    h1 = market["H1"]["score"]
-
-    if m15 >= 2 and h1 >= 2:
-        return "ВВЕРХ 🟢"
-
-    if m15 <= -2 and h1 <= -2:
-        return "ВНИЗ 🔴"
-
-    return "БОКОВОЕ ДВИЖЕНИЕ 🟡"
-
-
-# ==========================================================
-# СОЗДАНИЕ СИГНАЛА
-# ==========================================================
-def make_signal(market):
-    m5 = market["M5"]
-    m15 = market["M15"]
-    h1 = market["H1"]
-
-    if (
-        m5["score"] >= 5
-        and m15["score"] >= 2
-        and h1["score"] >= 2
-    ):
+    # Не открываем сигнал при слабом подтверждении
+    if buy_score >= 7 and buy_score - sell_score >= 4:
         direction = "BUY"
+        sl = entry - atr * 1.5
+        tp1 = entry + atr * 1.0
+        tp2 = entry + atr * 2.0
+        tp3 = entry + atr * 3.0
 
-    elif (
-        m5["score"] <= -5
-        and m15["score"] <= -2
-        and h1["score"] <= -2
-    ):
+    elif sell_score >= 7 and sell_score - buy_score <= -4:
         direction = "SELL"
+        sl = entry + atr * 1.5
+        tp1 = entry - atr * 1.0
+        tp2 = entry - atr * 2.0
+        tp3 = entry - atr * 3.0
 
     else:
         return None
-
-    entry = m5["price"]
-
-    distance = max(
-        m5["atr"] * ATR_MULTIPLIER,
-        entry * 0.0005,
-    )
-
-    if direction == "BUY":
-        sl = entry - distance
-        tp1 = entry + distance
-        tp2 = entry + distance * 2
-        tp3 = entry + distance * 3
-
-    else:
-        sl = entry + distance
-        tp1 = entry - distance
-        tp2 = entry - distance * 2
-        tp3 = entry - distance * 3
 
     return {
         "direction": direction,
@@ -498,507 +277,204 @@ def make_signal(market):
         "tp1": tp1,
         "tp2": tp2,
         "tp3": tp3,
-        "done": [False, False, False],
-        "closed": False,
-        "messages": {},
-        "last_checked_bar": None,
+        "buy_score": buy_score,
+        "sell_score": sell_score,
+        "rsi": float(a.rsi),
+        "adx": float(a.adx),
+        "candle": str(a.datetime)
     }
 
 
-# ==========================================================
-# ТЕКСТ СИГНАЛА
-# ==========================================================
-def signal_text(signal):
+# ==========================================
+# ФОРМИРОВАНИЕ СИГНАЛА
+# ==========================================
+
+def format_signal(s):
     return (
-        "🎯 GOLD SNIPER ULTRA MAX\n"
-        "━━━━━━━━━━━━━━━━━━\n\n"
-        f"📍 НАПРАВЛЕНИЕ: {signal['direction']}\n\n"
-        f"💰 ВХОД: {signal['entry']:.2f}\n"
-        f"🛑 STOP LOSS: {signal['sl']:.2f}\n\n"
-        f"🎯 TP1: {signal['tp1']:.2f}\n"
-        f"🎯 TP2: {signal['tp2']:.2f}\n"
-        f"🎯 TP3: {signal['tp3']:.2f}\n\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        "📊 Анализ: M5 + M15 + H1\n"
-        "⚠️ Проверь цену у своего брокера."
+        "🎯 GOLD SNIPER PRO\n"
+        "━━━━━━━━━━━━━━━━\n"
+        f"📊 Инструмент: {SYMBOL}\n"
+        f"📈 Направление: {s['direction']}\n\n"
+        f"💰 Вход: {s['entry']:.2f}\n"
+        f"🛑 Stop Loss: {s['sl']:.2f}\n\n"
+        f"🥇 TP1: {s['tp1']:.2f}\n"
+        f"🥈 TP2: {s['tp2']:.2f}\n"
+        f"🥉 TP3: {s['tp3']:.2f}\n\n"
+        f"RSI: {s['rsi']:.1f}\n"
+        f"ADX: {s['adx']:.1f}\n"
+        f"Подтверждение BUY: {s['buy_score']}\n"
+        f"Подтверждение SELL: {s['sell_score']}\n\n"
+        f"🕯 Свеча: {s['candle']}\n"
+        "⚠️ Сигнал не гарантирует прибыль.\n"
+        "Проверяй цену у своего брокера."
     )
 
 
-# ==========================================================
-# ОТПРАВКА СИГНАЛА ТЕБЕ И В БУДУЩЕМ В КАНАЛЫ
-# ==========================================================
-async def publish_signal(application, signal):
-    global active_trade
+# ==========================================
+# TELEGRAM КОМАНДЫ
+# ==========================================
 
-    active_trade = signal
-
-    for destination in get_destinations():
-        try:
-            message = await application.bot.send_message(
-                chat_id=destination,
-                text=signal_text(signal),
-            )
-
-            active_trade["messages"][destination] = (
-                message.message_id
-            )
-
-        except Exception as error:
-            logger.error(
-                "Не удалось отправить сообщение в %s: %s",
-                destination,
-                error,
-            )
-
-    if not active_trade["messages"]:
-        active_trade = None
-        raise RuntimeError(
-            "Не удалось отправить сигнал ни в один чат"
-        )
-
-
-# ==========================================================
-# ОБНОВЛЕНИЕ СООБЩЕНИЯ С TP И SL
-# ==========================================================
-def trade_update_text(trade):
-    return (
-        "🎯 GOLD SNIPER ULTRA MAX\n"
-        "━━━━━━━━━━━━━━━━━━\n\n"
-        f"📍 Направление: {trade['direction']}\n"
-        f"💰 Вход: {trade['entry']:.2f}\n"
-        f"🛑 SL: {trade['sl']:.2f}\n\n"
-        f"{'✅' if trade['done'][0] else '⬜'} "
-        f"TP1: {trade['tp1']:.2f}\n"
-        f"{'✅' if trade['done'][1] else '⬜'} "
-        f"TP2: {trade['tp2']:.2f}\n"
-        f"{'✅' if trade['done'][2] else '⬜'} "
-        f"TP3: {trade['tp3']:.2f}\n\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        "Статус отслеживания обновлён."
-    )
-
-
-async def edit_trade_messages(application, text):
-    if not active_trade:
-        return
-
-    for chat_id, message_id in list(
-        active_trade["messages"].items()
-    ):
-        try:
-            await application.bot.edit_message_text(
-                chat_id=chat_id,
-                message_id=message_id,
-                text=text,
-            )
-
-        except Exception as error:
-            logger.warning(
-                "Не удалось изменить сообщение: %s",
-                error,
-            )
-
-
-# ==========================================================
-# ПРОВЕРКА TP И SL ПО НОВОЙ ЗАКРЫТОЙ СВЕЧЕ
-# ==========================================================
-async def check_trade(application, market):
-    global active_trade
-
-    trade = active_trade
-
-    if not trade or trade["closed"]:
-        return
-
-    candle = market["M5"]
-
-    if candle["time"] == trade["last_checked_bar"]:
-        return
-
-    trade["last_checked_bar"] = candle["time"]
-
-    high = candle["high"]
-    low = candle["low"]
-
-    if trade["direction"] == "BUY":
-        sl_hit = low <= trade["sl"]
-
-        targets = [
-            high >= trade["tp1"],
-            high >= trade["tp2"],
-            high >= trade["tp3"],
-        ]
-
-    else:
-        sl_hit = high >= trade["sl"]
-
-        targets = [
-            low <= trade["tp1"],
-            low <= trade["tp2"],
-            low <= trade["tp3"],
-        ]
-
-    # Консервативное правило:
-    # если одна свеча коснулась SL и TP,
-    # считаем, что сначала был SL.
-    if sl_hit:
-        trade["closed"] = True
-
-        await edit_trade_messages(
-            application,
-            "❌ GOLD SNIPER\n\n"
-            "STOP LOSS достигнут.\n"
-            "Сигнал закрыт.",
-        )
-
-        logger.info("Сработал STOP LOSS")
-        return
-
-    changed = False
-
-    for i in range(3):
-        if targets[i] and not trade["done"][i]:
-            trade["done"][i] = True
-            changed = True
-
-    if changed:
-        text = trade_update_text(trade)
-
-        if all(trade["done"]):
-            trade["closed"] = True
-            text += "\n\n🏆 ВСЕ ТРИ ЦЕЛИ ДОСТИГНУТЫ!"
-
-        await edit_trade_messages(
-            application,
-            text,
-        )
-
-
-# ==========================================================
-# TELEGRAM: /START
-# ==========================================================
-async def start_command(update, context):
-    if not await admin_only(update):
-        return
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    subscribers.add(chat_id)
 
     await update.message.reply_text(
-        "🤖 GOLD SNIPER ULTRA MAX\n\n"
-        "Бот запущен.\n"
-        "Доступ есть только у тебя.\n\n"
-        "/signal — получить сигнал\n"
-        "/status — анализ рынка\n"
-        "/trade — текущая сделка\n"
+        "🤖 GOLD SNIPER PRO запущен!\n\n"
+        "Я анализирую XAU/USD.\n\n"
+        "Команды:\n"
+        "/signal — анализ рынка сейчас\n"
+        "/status — состояние бота\n"
+        "/stats — количество сигналов\n"
+        "/help — помощь\n\n"
+        "Сначала используй демо-счёт."
+    )
+
+
+async def signal_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("🔎 Анализирую золото...")
+
+    try:
+        result = await asyncio.to_thread(analyze_market)
+
+        if result is None:
+            await update.message.reply_text(
+                "⏳ Сейчас нет сильного подтверждённого сигнала.\n"
+                "Лучше подождать."
+            )
+            return
+
+        await update.message.reply_text(format_signal(result))
+
+    except Exception as e:
+        logger.exception("Ошибка анализа")
+        await update.message.reply_text(
+            f"❌ Не удалось получить данные: {str(e)[:250]}"
+        )
+
+
+async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "🟢 GOLD SNIPER PRO работает.\n"
+        f"Инструмент: {SYMBOL}\n"
+        f"Проверка: каждые {SCAN_SECONDS} секунд\n"
+        "Таймфреймы: M5 / M15 / H1"
+    )
+
+
+async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        f"📊 Сохранено сигналов: {get_stats()}\n"
+        "Это количество созданных сигналов, а не прибыльных сделок."
+    )
+
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "/start — запуск\n"
+        "/signal — анализ золота\n"
+        "/status — состояние бота\n"
+        "/stats — статистика\n"
         "/help — помощь"
     )
 
 
-# ==========================================================
-# TELEGRAM: /HELP
-# ==========================================================
-async def help_command(update, context):
-    if not await admin_only(update):
-        return
-
-    await update.message.reply_text(
-        "📚 КОМАНДЫ GOLD SNIPER\n\n"
-        "/start — запуск\n"
-        "/signal — новый сигнал\n"
-        "/status — анализ рынка\n"
-        "/trade — текущая сделка\n"
-        "/help — помощь\n\n"
-        "Сейчас бот работает только для владельца."
-    )
-
-
-# ==========================================================
-# TELEGRAM: /SIGNAL
-# ==========================================================
-async def signal_command(update, context):
-    global active_trade
-    global last_signal_time
-
-    if not await admin_only(update):
-        return
-
-    if active_trade and not active_trade["closed"]:
-        await update.message.reply_text(
-            "⚠️ Уже есть активный сигнал.\n"
-            "Используй /trade для проверки."
-        )
-        return
-
-    await update.message.reply_text(
-        "⏳ Анализирую золото M5, M15 и H1..."
-    )
-
-    try:
-        market = await asyncio.to_thread(get_market)
-        signal = make_signal(market)
-
-        if not signal:
-            await update.message.reply_text(
-                "⏳ Сильного сигнала пока нет.\n"
-                "Лучше подождать подтверждения."
-            )
-            return
-
-        await publish_signal(context.application, signal)
-
-        last_signal_time = time.time()
-
-    except Exception as error:
-        logger.exception("Ошибка /signal")
-
-        await update.message.reply_text(
-            "❌ Ошибка анализа:\n" + str(error)
-        )
-
-
-# ==========================================================
-# TELEGRAM: /STATUS
-# ==========================================================
-async def status_command(update, context):
-    if not await admin_only(update):
-        return
-
-    await update.message.reply_text(
-        "⏳ Проверяю рынок..."
-    )
-
-    try:
-        market = await asyncio.to_thread(get_market)
-
-        text = (
-            "📊 GOLD SNIPER — АНАЛИЗ\n"
-            "━━━━━━━━━━━━━━━━━━\n\n"
-            f"Тренд: {trend_name(market)}\n\n"
-        )
-
-        for timeframe in ["M5", "M15", "H1"]:
-            item = market[timeframe]
-
-            text += (
-                f"📈 {timeframe}\n"
-                f"Цена: {item['price']:.2f}\n"
-                f"Score: {item['score']}\n"
-                f"RSI: {item['rsi']:.1f}\n"
-                f"ADX: {item['adx']:.1f}\n\n"
-            )
-
-        await update.message.reply_text(text)
-
-    except Exception as error:
-        logger.exception("Ошибка /status")
-
-        await update.message.reply_text(
-            "❌ Ошибка:\n" + str(error)
-        )
-
-
-# ==========================================================
-# TELEGRAM: /TRADE
-# ==========================================================
-async def trade_command(update, context):
-    if not await admin_only(update):
-        return
-
-    if not active_trade or active_trade["closed"]:
-        await update.message.reply_text(
-            "Сейчас нет активной сделки."
-        )
-        return
-
-    await update.message.reply_text(
-        trade_update_text(active_trade)
-    )
-
-
-# ==========================================================
-# ОТСЛЕЖИВАНИЕ ИЗМЕНЕНИЯ ТРЕНДА
-# ==========================================================
-async def check_trend(application, market):
-    global confirmed_trend
-    global candidate_trend
-    global candidate_count
-    global last_m5_bar
-
-    current_bar = market["M5"]["time"]
-
-    if current_bar == last_m5_bar:
-        return
-
-    last_m5_bar = current_bar
-
-    trend = trend_name(market)
-
-    if confirmed_trend is None:
-        confirmed_trend = trend
-        candidate_trend = trend
-        candidate_count = 0
-        return
-
-    if trend == confirmed_trend:
-        candidate_trend = trend
-        candidate_count = 0
-        return
-
-    if trend == candidate_trend:
-        candidate_count += 1
-    else:
-        candidate_trend = trend
-        candidate_count = 1
-
-    # Подтверждение на двух новых закрытых свечах M5
-    if candidate_count >= 2:
-        confirmed_trend = trend
-        candidate_count = 0
-
-        message = (
-            "🔔 ИЗМЕНЕНИЕ ТРЕНДА ЗОЛОТА\n\n"
-            f"Новый тренд: {trend}\n\n"
-            "Проверь график перед входом."
-        )
-
-        for destination in get_destinations():
-            try:
-                await application.bot.send_message(
-                    chat_id=destination,
-                    text=message,
-                )
-
-            except Exception as error:
-                logger.warning(
-                    "Ошибка отправки тренда: %s",
-                    error,
-                )
-
-
-# ==========================================================
+# ==========================================
 # АВТОМАТИЧЕСКИЙ СКАНЕР
-# ==========================================================
-async def scanner(application):
-    global active_trade
-    global last_signal_time
+# ==========================================
 
-    logger.info("Автоматический сканер запущен")
+async def scanner(app: Application):
+    global last_signal_time, last_signal
 
     while True:
         try:
-            market = await asyncio.to_thread(get_market)
+            result = await asyncio.to_thread(analyze_market)
 
-            await check_trend(
-                application,
-                market,
-            )
+            if result:
+                now = datetime.now(timezone.utc)
 
-            if active_trade and not active_trade["closed"]:
-                await check_trade(
-                    application,
-                    market,
+                candle_key = result["candle"]
+                previous_key = (
+                    last_signal.get("candle") if last_signal else None
                 )
 
-            if (
-                (not active_trade or active_trade["closed"])
-                and time.time() - last_signal_time >= SIGNAL_COOLDOWN
-            ):
-                signal = make_signal(market)
+                cooldown_ok = (
+                    last_signal_time is None or
+                    (now - last_signal_time).total_seconds()
+                    >= COOLDOWN_MINUTES * 60
+                )
 
-                if signal:
-                    await publish_signal(
-                        application,
-                        signal,
+                if candle_key != previous_key and cooldown_ok:
+                    message = format_signal(result)
+
+                    save_signal(
+                        result["direction"],
+                        result["entry"],
+                        result["sl"],
+                        result["tp1"],
+                        result["tp2"],
+                        result["tp3"]
                     )
 
-                    last_signal_time = time.time()
+                    recipients = set(subscribers)
 
-        except Exception as error:
-            logger.exception(
-                "Ошибка автоматического сканера: %s",
-                error,
-            )
+                    for channel in CHANNEL_IDS:
+                        recipients.add(channel)
+
+                    for chat_id in recipients:
+                        try:
+                            await app.bot.send_message(
+                                chat_id=chat_id,
+                                text=message
+                            )
+                        except Exception:
+                            logger.exception(
+                                "Не удалось отправить сообщение: %s",
+                                chat_id
+                            )
+
+                    last_signal_time = now
+                    last_signal = result
+
+        except Exception:
+            logger.exception("Ошибка автоматического сканера")
 
         await asyncio.sleep(SCAN_SECONDS)
 
 
-# ==========================================================
-# ЗАПУСК СКАНЕРА ПОСЛЕ ЗАПУСКА TELEGRAM
-# ==========================================================
-async def post_init(application):
-    application.create_task(
-        scanner(application)
-    )
+async def post_init(app: Application):
+    asyncio.create_task(scanner(app))
 
 
-# ==========================================================
-# WEB SERVER ДЛЯ RENDER
-# ==========================================================
-@app.route("/")
-def home():
-    return jsonify({
-        "bot": "GOLD SNIPER ULTRA MAX",
-        "status": "running",
-    })
+# ==========================================
+# ЗАПУСК
+# ==========================================
 
-
-@app.route("/health")
-def health():
-    return jsonify({
-        "ok": True,
-    })
-
-
-def run_web():
-    port = int(
-        os.environ.get("PORT", 10000)
-    )
-
-    app.run(
-        host="0.0.0.0",
-        port=port,
-    )
-
-
-# ==========================================================
-# ГЛАВНЫЙ ЗАПУСК
-# ==========================================================
 def main():
-    check_settings()
+    if not BOT_TOKEN:
+        raise RuntimeError("Не задан BOT_TOKEN в Environment")
 
-    threading.Thread(
-        target=run_web,
-        daemon=True,
-    ).start()
+    if not API_KEY:
+        raise RuntimeError("Не задан TWELVE_DATA_API_KEY в Environment")
 
-    application = (
+    init_db()
+
+    print("Goodbye")
+    logger.info("GOLD SNIPER PRO запускается")
+
+    app = (
         Application.builder()
         .token(BOT_TOKEN)
         .post_init(post_init)
         .build()
     )
 
-    application.add_handler(
-        CommandHandler("start", start_command)
-    )
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("signal", signal_command))
+    app.add_handler(CommandHandler("status", status_command))
+    app.add_handler(CommandHandler("stats", stats_command))
+    app.add_handler(CommandHandler("help", help_command))
 
-    application.add_handler(
-        CommandHandler("help", help_command)
-    )
-
-    application.add_handler(
-        CommandHandler("signal", signal_command)
-    )
-
-    application.add_handler(
-        CommandHandler("status", status_command)
-    )
-
-    application.add_handler(
-        CommandHandler("trade", trade_command)
-    )
-
-    logger.info("GOLD SNIPER ULTRA MAX запускается")
-
-    application.run_polling()
+    app.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
