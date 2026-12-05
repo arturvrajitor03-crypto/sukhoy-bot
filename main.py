@@ -189,16 +189,43 @@ def risk_text(balance=None, risk_pct=None, setup=None):
             '⚠️ Расчёт лота — ориентировочный. Проверь размер контракта, стоимость пункта, валюту счёта, плечо и минимальный шаг лота у своего брокера. Не используй расчёт без проверки.')
 
 def format_signal(x):
-    side={'BUY':'🟢 BUY — ПОКУПКА','SELL':'🔴 SELL — ПРОДАЖА','WAIT':'🟡 WAIT — ОЖИДАНИЕ'}[x['side']]
-    lines=['🥇 GOLD AI PRO 6.0 — SNIPER ANALYSIS','━━━━━━━━━━━━━━━━━━',side,'━━━━━━━━━━━━━━━━━━',
-           f"💰 Цена / ориентир входа: {x['entry']:.2f}",f"🎯 Сила модели: {x['strength']}/100",f"⏱ Свежесть данных: {x['age']} мин."]
-    if x['side'] in ('BUY','SELL'):
-        lines += ['',f"🛡 STOP LOSS: {x['sl']:.2f}",f"🎯 TAKE PROFIT 1: {x['tp1']:.2f}",f"🎯 TAKE PROFIT 2: {x['tp2']:.2f}",f"🏆 TAKE PROFIT 3: {x['tp3']:.2f}",
-                  f"📐 Риск/прибыль до TP1: 1:1.0",'⚠️ Уровни расчётные; проверь спред и цену у брокера.']
-    else: lines += ['', 'Подтверждения недостаточно. Не входить только из-за этого анализа.']
-    lines += ['', 'СОГЛАСОВАННОСТЬ ТАЙМФРЕЙМОВ']
-    for tf,v in x['frames'].items(): lines.append(f"{tf}: оценка {v['score']:+d} | RSI {v['rsi']:.1f}")
-    lines += ['', '⚠️ GC=F — фьючерсный ориентир, не точная котировка XAUUSD вашего брокера.',f"🕒 {x['now']}"]
+    """Короткий VIP-формат: только главное, без лишних объяснений."""
+    labels = {
+        'BUY': ('🟢 BUY', 'ПОКУПКА'),
+        'SELL': ('🔴 SELL', 'ПРОДАЖА'),
+        'WAIT': ('🟡 WAIT', 'ОЖИДАНИЕ'),
+    }
+    signal, meaning = labels[x['side']]
+    lines = [
+        '🥇 GOLD AI PRO — VIP SIGNAL',
+        '━━━━━━━━━━━━━━━━━━',
+        f'{signal} — {meaning}',
+        '━━━━━━━━━━━━━━━━━━',
+        f"📍 ЦЕНА / ВХОД: {x['entry']:.2f}",
+        f"⚡ СИЛА СИГНАЛА: {x['strength']}/100",
+        f"📊 ТРЕНД: {'ВВЕРХ' if x['raw'] > 0 else 'ВНИЗ' if x['raw'] < 0 else 'НЕЙТРАЛЬНЫЙ'}",
+        '⏱ ТАЙМФРЕЙМ: M5 · M15 · H1 · H4',
+    ]
+    if x['side'] in ('BUY', 'SELL'):
+        risk = abs(x['entry'] - x['sl'])
+        lines += [
+            '',
+            f"🛡 STOP LOSS: {x['sl']:.2f}",
+            f"🎯 TAKE PROFIT 1: {x['tp1']:.2f}",
+            f"🎯 TAKE PROFIT 2: {x['tp2']:.2f}",
+            f"🏆 TAKE PROFIT 3: {x['tp3']:.2f}",
+            f"📐 РИСК / ПРИБЫЛЬ: 1:{(abs(x['tp1']-x['entry'])/risk if risk else 0):.1f}",
+        ]
+    else:
+        lines += ['', '⏸ НЕТ ПОДТВЕРЖДЕНИЯ — НЕ ВХОДИТЬ.']
+        if x['age'] > 45:
+            lines += ['⚠️ ДАННЫЕ УСТАРЕЛИ — дождись обновления котировок.']
+    lines += [
+        '',
+        f"🕒 ОБНОВЛЕНО: {x['now']}",
+        f"📡 СВЕЖЕСТЬ ДАННЫХ: {x['age']} мин.",
+        '⚠️ GC=F — фьючерсный ориентир, цена может отличаться от XAUUSD у брокера.',
+    ]
     return '\n'.join(lines)
 
 def analysis_text(x):
