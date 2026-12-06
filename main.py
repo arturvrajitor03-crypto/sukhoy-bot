@@ -24,7 +24,7 @@ from telegram.ext import Application, CommandHandler, ContextTypes
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 BYBIT_SYMBOL = os.getenv("BYBIT_SYMBOL", "XAUUSDT").strip().upper()
 BYBIT_CATEGORY = os.getenv("BYBIT_CATEGORY", "linear").strip().lower()
-BYBIT_BASE_URL = os.getenv("BYBIT_BASE_URL", "https://api.bybit.com").rstrip("/")
+BYBIT_BASE_URL = os.getenv("BYBIT_BASE_URL", "https://api.bytick.com").rstrip("/")
 
 SCAN_INTERVAL = max(60, int(os.getenv("SCAN_INTERVAL", "300")))
 MIN_SIGNAL_STRENGTH = int(os.getenv("MIN_SIGNAL_STRENGTH", "70"))
@@ -69,15 +69,56 @@ threading.Thread(target=start_health_server, daemon=True).start()
 # ---------------- BYBIT MARKET DATA ----------------
 
 def bybit_get(path, params):
-    url = f"{BYBIT_BASE_URL}{path}"
-    response = SESSION.get(url, params=params, timeout=20)
-    response.raise_for_status()
-    payload = response.json()
-    if payload.get("retCode") != 0:
-        raise RuntimeError(
-            f"Bybit API {payload.get('retCode')}: {payload.get('retMsg', 'unknown error')}"
-        )
-    return payload.get("result", {})
+    # Bybit documents api.bytick.com as an alternative mainnet endpoint.
+    # Try the configured endpoint first, then the other official global endpoint.
+    endpoints = [BYBIT_BASE_URL]
+    for candidate in ("https://api.bytick.com", "https://api.bybit.com"):
+        if candidate not in endpoints:
+            endpoints.append(candidate)
+
+    errors = []
+    for base_url in endpoints:
+        url = f"{base_url}{path}"
+        try:
+            response = SESSION.get(url, params=params, timeout=20)
+
+            if response.status_code == 403:
+                body = (response.text or "").strip().replace("\\n", " ")[:450]
+                errors.append(f"{base_url}: HTTP 403 Forbidden; body={body or '[empty]'}")
+                log.warning("Bybit endpoint blocked: %s | %s", base_url, body[:200])
+                continue
+
+            response.raise_for_status()
+            try:
+                payload = response.json()
+            except ValueError:
+                errors.append(
+                    f"{base_url}: ответ не JSON: {(response.text or '')[:250]}"
+                )
+                continue
+
+            if payload.get("retCode") != 0:
+                raise RuntimeError(
+                    f"Bybit API {payload.get('retCode')}: "
+                    f"{payload.get('retMsg', 'unknown error')}"
+                )
+
+            log.info("Bybit API connected: %s", base_url)
+            return payload.get("result", {})
+
+        except requests.RequestException as exc:
+            detail = ""
+            if getattr(exc, "response", None) is not None:
+                detail = (exc.response.text or "")[:300]
+            errors.append(f"{base_url}: {exc}; body={detail}")
+            log.warning("Bybit request failed at %s: %s", base_url, exc)
+
+    raise RuntimeError(
+        "Не удалось подключиться к официальным API Bybit. "
+        + " || ".join(errors)[:1100]
+        + " Проверьте регион/IP Render и текст ответа. "
+          "Если Bybit сообщает о запрещённом регионе/IP, не обходите ограничение."
+    )
 
 
 def validate_instrument():
