@@ -4,11 +4,8 @@ import time
 import json
 import asyncio
 import logging
-import threading
-import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
-
 import requests
+import xml.etree.ElementTree as ET
 
 from telegram import Update, ReplyKeyboardMarkup
 from telegram.ext import (
@@ -16,23 +13,21 @@ from telegram.ext import (
     CommandHandler,
     MessageHandler,
     ContextTypes,
-    filters
+    filters,
 )
 
-# =========================================================
+# =====================================================
 # GOLD AI PRO 10.0 ELITE
-# =========================================================
+# BYBIT MARKET DATA
+# =====================================================
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-CHAT_ID = os.getenv("CHAT_ID", "").strip()
+SYMBOL = os.getenv("BYBIT_SYMBOL", "XAUTUSDT").upper().strip()
+CATEGORY = os.getenv("BYBIT_CATEGORY", "spot").lower().strip()
+SCAN_SECONDS = max(60, int(os.getenv("SCAN_SECONDS", "300")))
+STATE_FILE = os.getenv("STATE_FILE", "/tmp/gold_ai_state.json")
 
-API_KEY = os.getenv("TWELVE_DATA_API_KEY", "").strip()
-
-SYMBOL = os.getenv("GOLD_SYMBOL", "XAU/USD").strip()
-SCAN_SECONDS = max(300, int(os.getenv("SCAN_SECONDS", "300")))
-STATE_FILE = os.getenv("STATE_FILE", "/tmp/gold_state.json")
-
-VERSION = "10.0 ELITE"
+BASE_URL = "https://api.bybit.com"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -41,272 +36,241 @@ logging.basicConfig(
 log = logging.getLogger("GOLD_AI_PRO")
 
 HTTP = requests.Session()
-HTTP.headers.update({
-    "User-Agent": "GOLD-AI-PRO/10.0",
-    "Accept": "application/json"
-})
+HTTP.headers.update({"User-Agent": "GOLD-AI-PRO/10.0"})
 
-# =========================================================
-# TELEGRAM КНОПКИ
-# =========================================================
+TIMEFRAMES = {
+    "M5": "5",
+    "M15": "15",
+    "H1": "60",
+    "H4": "240",
+}
 
 KEYBOARD = ReplyKeyboardMarkup(
     [
         ["📊 СИГНАЛ", "🚀 ИМПУЛЬС"],
         ["📰 НОВОСТИ", "🛡️ МОЯ СДЕЛКА"],
-        ["ℹ️ СТАТУС"]
+        ["ℹ️ СТАТУС"],
     ],
     resize_keyboard=True
 )
 
-# =========================================================
-# НАСТРОЙКИ РЫНКА
-# =========================================================
-
-TIMEFRAMES = {
-    "M5": {
-        "interval": "5min",
-        "outputsize": 500,
-        "max_age": 1200
-    },
-    "M15": {
-        "interval": "15min",
-        "outputsize": 500,
-        "max_age": 3600
-    },
-    "H1": {
-        "interval": "1h",
-        "outputsize": 1200,
-        "max_age": 14400
-    }
-}
-
 NEWS_URL = (
     "https://news.google.com/rss/search?"
-    "q=gold+OR+Federal+Reserve+OR+US+inflation+"
-    "OR+NFP+OR+US+dollar+when:1d"
+    "q=gold+OR+Federal+Reserve+OR+US+inflation+OR+NFP+when:1d"
     "&hl=en-US&gl=US&ceid=US:en"
 )
 
 UP_WORDS = [
-    "dollar falls",
-    "dollar weakens",
-    "rate cut",
-    "lower rates",
-    "gold rises",
-    "gold gains",
-    "yields fall",
-    "safe haven",
-    "inflation rises",
-    "geopolitical tensions"
+    "gold rises", "gold gains", "gold jumps",
+    "dollar falls", "dollar weakens",
+    "rate cut", "yields fall", "safe haven"
 ]
 
 DOWN_WORDS = [
-    "dollar rises",
-    "dollar strengthens",
-    "rate hike",
-    "higher rates",
-    "gold falls",
-    "gold drops",
-    "yields rise",
-    "inflation falls"
+    "gold falls", "gold drops", "gold tumbles",
+    "dollar rises", "dollar strengthens",
+    "rate hike", "yields rise"
 ]
 
-# =========================================================
-# СОСТОЯНИЕ
-# =========================================================
+
+# =====================================================
+# STATE
+# =====================================================
 
 def load_state():
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-        if not isinstance(data, dict):
-            data = {}
+            if isinstance(data, dict):
+                return data
     except Exception:
-        data = {}
+        pass
 
-    data.setdefault("subscribers", [])
-    data.setdefault("active_trade", None)
-    data.setdefault("last_signal", "")
-    data.setdefault("last_signal_time", 0)
-    data.setdefault("last_impulse", "")
-    data.setdefault("last_impulse_time", 0)
-    data.setdefault("last_news_hash", "")
-
-    if CHAT_ID:
-        try:
-            chat_id = int(CHAT_ID)
-            if chat_id not in data["subscribers"]:
-                data["subscribers"].append(chat_id)
-        except ValueError:
-            log.warning("CHAT_ID должен быть числом")
-
-    return data
+    return {
+        "subscribers": [],
+        "active_trade": None,
+        "last_signal": "",
+        "last_signal_time": 0,
+        "last_impulse": "",
+        "last_impulse_time": 0,
+    }
 
 
 STATE = load_state()
 
+for key, default in {
+    "subscribers": [],
+    "active_trade": None,
+    "last_signal": "",
+    "last_signal_time": 0,
+    "last_impulse": "",
+    "last_impulse_time": 0,
+}.items():
+    STATE.setdefault(key, default)
+
 
 def save_state():
     try:
-        temp = STATE_FILE + ".tmp"
-        with open(temp, "w", encoding="utf-8") as f:
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(STATE, f, ensure_ascii=False)
-        os.replace(temp, STATE_FILE)
+        os.replace(tmp, STATE_FILE)
     except Exception:
-        log.exception("Ошибка сохранения состояния")
+        log.exception("State save error")
 
 
-def add_chat(chat_id):
+def add_subscriber(chat_id):
     if chat_id not in STATE["subscribers"]:
         STATE["subscribers"].append(chat_id)
         save_state()
 
 
-# =========================================================
-# КЭШ КОТИРОВОК
-# =========================================================
+# =====================================================
+# BYBIT API
+# =====================================================
 
-MARKET_CACHE = {}
-CACHE_LOCK = threading.Lock()
-CACHE_SECONDS = 90
+def bybit_get(path, params):
+    response = HTTP.get(
+        BASE_URL + path,
+        params=params,
+        timeout=15
+    )
+    response.raise_for_status()
 
+    data = response.json()
 
-def fetch_candles(name, cfg):
-    if not API_KEY:
+    if data.get("retCode") != 0:
         raise RuntimeError(
-            "Нет TWELVE_DATA_API_KEY в Render Environment"
+            f"Bybit {data.get('retCode')}: {data.get('retMsg')}"
         )
 
-    interval = cfg["interval"]
+    return data.get("result", {})
 
-    with CACHE_LOCK:
-        cached = MARKET_CACHE.get(interval)
 
-        if cached and time.time() - cached["time"] < CACHE_SECONDS:
-            return cached["candles"]
-
-    url = "https://api.twelvedata.com/time_series"
-
-    response = HTTP.get(
-        url,
-        params={
-            "symbol": SYMBOL,
-            "interval": interval,
-            "outputsize": cfg["outputsize"],
-            "apikey": API_KEY,
-            "timezone": "UTC",
-            "format": "JSON"
-        },
-        timeout=25
+def check_symbol():
+    result = bybit_get(
+        "/v5/market/instruments-info",
+        {
+            "category": CATEGORY,
+            "symbol": SYMBOL
+        }
     )
 
-    response.raise_for_status()
-    payload = response.json()
+    instruments = result.get("list", [])
 
-    if payload.get("status") == "error" or payload.get("code"):
+    if not instruments:
         raise RuntimeError(
-            "Twelve Data: " +
-            str(payload.get("message", payload))
+            f"BYBIT не нашёл {SYMBOL} в категории {CATEGORY}. "
+            "Проверь название инструмента и категорию."
         )
 
-    values = payload.get("values")
+    log.info(
+        "Bybit instrument confirmed: %s / %s",
+        CATEGORY, SYMBOL
+    )
 
-    if not values:
-        raise RuntimeError(
-            "Провайдер не вернул свечи: " + str(payload)
-        )
+
+def fetch_candles(interval):
+    result = bybit_get(
+        "/v5/market/kline",
+        {
+            "category": CATEGORY,
+            "symbol": SYMBOL,
+            "interval": interval,
+            "limit": 1000
+        }
+    )
+
+    raw = result.get("list", [])
 
     candles = []
 
-    for item in reversed(values):
-        try:
-            dt = datetime.strptime(
-                item["datetime"],
-                "%Y-%m-%d %H:%M:%S"
-            ).replace(tzinfo=timezone.utc)
+    for item in reversed(raw):
+        candles.append({
+            "time": int(item[0]) // 1000,
+            "open": float(item[1]),
+            "high": float(item[2]),
+            "low": float(item[3]),
+            "close": float(item[4]),
+            "volume": float(item[5]),
+        })
 
-            candles.append({
-                "time": int(dt.timestamp()),
-                "open": float(item["open"]),
-                "high": float(item["high"]),
-                "low": float(item["low"]),
-                "close": float(item["close"]),
-                "volume": float(item.get("volume") or 0)
-            })
-
-        except (KeyError, TypeError, ValueError):
-            continue
-
-    if len(candles) < 210:
+    if len(candles) < 220:
         raise RuntimeError(
-            f"{name}: получено только {len(candles)} свечей"
+            f"Мало свечей для интервала {interval}: {len(candles)}"
         )
 
-    if candles[-1]["time"] <= candles[-2]["time"]:
-        raise RuntimeError("Время свечей некорректно")
+    return candles
 
-    with CACHE_LOCK:
-        MARKET_CACHE[interval] = {
-            "time": time.time(),
-            "candles": candles
+
+def get_live_price():
+    result = bybit_get(
+        "/v5/market/tickers",
+        {
+            "category": CATEGORY,
+            "symbol": SYMBOL
         }
-
-    log.info(
-        "Котировки получены: %s %s, свечей: %s",
-        SYMBOL, name, len(candles)
     )
 
-    return candles
+    items = result.get("list", [])
+
+    if not items:
+        raise RuntimeError("Bybit не вернул текущую цену")
+
+    price = float(items[0]["lastPrice"])
+
+    if price <= 0:
+        raise RuntimeError("Некорректная цена Bybit")
+
+    return price
 
 
 def get_market():
     result = {}
 
-    for name, cfg in TIMEFRAMES.items():
-        candles = fetch_candles(name, cfg)
+    for name, interval in TIMEFRAMES.items():
+        candles = fetch_candles(interval)
 
-        age = time.time() - candles[-1]["time"]
+        # Убираем незакрытую свечу
+        closed = candles[:-1]
 
-        if age < -120:
+        if len(closed) < 200:
+            raise RuntimeError(f"{name}: мало закрытых свечей")
+
+        duration = int(interval) * 60
+        age = time.time() - (
+            closed[-1]["time"] + duration
+        )
+
+        if age < -120 or age > duration * 2:
             raise RuntimeError(
-                f"{name}: время последней свечи из будущего"
+                f"{name}: устаревшие данные ({age / 60:.1f} мин.)"
             )
 
-        if age > cfg["max_age"]:
-            raise RuntimeError(
-                f"{name}: устаревшие данные "
-                f"({age / 60:.1f} минут)"
-            )
+        result[name] = closed
 
-        result[name] = candles
+    price = get_live_price()
+
+    return result, price
+
+
+# =====================================================
+# INDICATORS
+# =====================================================
+
+def ema(values, period):
+    alpha = 2 / (period + 1)
+    result = [values[0]]
+
+    for value in values[1:]:
+        result.append(
+            alpha * value + (1 - alpha) * result[-1]
+        )
 
     return result
 
 
-# =========================================================
-# ИНДИКАТОРЫ
-# =========================================================
-
-def ema(values, period):
-    if not values:
-        raise RuntimeError("Нет данных EMA")
-
-    alpha = 2.0 / (period + 1)
-    output = [values[0]]
-
-    for value in values[1:]:
-        output.append(
-            alpha * value + (1 - alpha) * output[-1]
-        )
-
-    return output
-
-
 def rsi(values, period=14):
-    if len(values) < period + 1:
-        raise RuntimeError("Недостаточно данных RSI")
-
     changes = [
         values[i] - values[i - 1]
         for i in range(1, len(values))
@@ -327,7 +291,7 @@ def rsi(values, period=14):
     return 100 - 100 / (1 + avg_gain / avg_loss)
 
 
-def atr(candles, period=14):
+def calculate_atr(candles, period=14):
     values = []
 
     for i in range(1, len(candles)):
@@ -361,22 +325,16 @@ def macd(values):
 
 
 def analyze_frame(candles):
-    # Используем только закрытые свечи.
-    closed = candles[:-1]
-
-    if len(closed) < 200:
-        raise RuntimeError("Мало закрытых свечей")
-
-    closes = [x["close"] for x in closed]
+    closes = [c["close"] for c in candles]
 
     price = closes[-1]
+
     e20 = ema(closes, 20)[-1]
     e50 = ema(closes, 50)[-1]
     e200 = ema(closes, 200)[-1]
 
     rv = rsi(closes)
     mv, ms = macd(closes)
-    av = atr(closed)
 
     score = 0
 
@@ -394,50 +352,14 @@ def analyze_frame(candles):
         "rsi": rv,
         "macd": mv,
         "macd_signal": ms,
-        "atr": av,
+        "atr": calculate_atr(candles),
         "score": score,
-        "candles": closed
     }
 
 
-# =========================================================
-# СОЗДАНИЕ H4 ИЗ H1
-# =========================================================
-
-def aggregate_h4(h1):
-    buckets = {}
-
-    for c in h1:
-        key = (c["time"] // 14400) * 14400
-
-        if key not in buckets:
-            buckets[key] = {
-                "time": key,
-                "open": c["open"],
-                "high": c["high"],
-                "low": c["low"],
-                "close": c["close"],
-                "volume": c["volume"]
-            }
-        else:
-            b = buckets[key]
-            b["high"] = max(b["high"], c["high"])
-            b["low"] = min(b["low"], c["low"])
-            b["close"] = c["close"]
-            b["volume"] += c["volume"]
-
-    current = (int(time.time()) // 14400) * 14400
-
-    return [
-        buckets[k]
-        for k in sorted(buckets)
-        if k < current
-    ]
-
-
-# =========================================================
-# АНАЛИЗ НОВОСТЕЙ
-# =========================================================
+# =====================================================
+# NEWS ANALYSIS
+# =====================================================
 
 def analyze_news():
     try:
@@ -445,10 +367,12 @@ def analyze_news():
         response.raise_for_status()
 
         root = ET.fromstring(response.content)
+
         items = []
 
         for node in root.findall(".//item")[:15]:
             title = node.findtext("title", "")
+
             if title:
                 items.append({
                     "title": title,
@@ -466,11 +390,11 @@ def analyze_news():
             down += sum(word in title for word in DOWN_WORDS)
 
         if up > down:
-            bias = "ПОТЕНЦИАЛЬНО ВВЕРХ"
+            bias = "ВОЗМОЖНО ПОДДЕРЖИВАЕТ РОСТ"
         elif down > up:
-            bias = "ПОТЕНЦИАЛЬНО ВНИЗ"
+            bias = "ВОЗМОЖНО ДАВИТ НА ЗОЛОТО"
         else:
-            bias = "НЕЙТРАЛЬНО / СМЕШАННО"
+            bias = "СМЕШАННЫЙ ФОН"
 
         return {
             "items": items,
@@ -479,7 +403,7 @@ def analyze_news():
         }
 
     except Exception as e:
-        log.warning("Новости недоступны: %s", e)
+        log.warning("News error: %s", e)
 
         return {
             "items": [],
@@ -488,9 +412,9 @@ def analyze_news():
         }
 
 
-# =========================================================
-# ДЕТЕКТОР ВОЗМОЖНОГО ИМПУЛЬСА
-# =========================================================
+# =====================================================
+# IMPULSE DETECTOR
+# =====================================================
 
 def detect_impulse(m5, m15):
     candles = m5["candles"]
@@ -531,36 +455,25 @@ def detect_impulse(m5, m15):
 
     if abs(movement) >= volatility * 0.7:
         points += 1
-        reasons.append("Ускорение цены")
 
         if direction is None:
             direction = "UP" if movement > 0 else "DOWN"
 
-    recent_ranges = [
-        x["high"] - x["low"]
-        for x in candles[-7:-1]
-    ]
+        reasons.append("Ускорение движения цены")
 
-    old_ranges = [
-        x["high"] - x["low"]
-        for x in candles[-25:-7]
-    ]
+    body = abs(last["close"] - last["open"])
 
-    if recent_ranges and old_ranges:
-        recent_avg = sum(recent_ranges) / len(recent_ranges)
-        old_avg = sum(old_ranges) / len(old_ranges)
-
-        if old_avg > 0 and recent_avg < old_avg * 0.8:
-            points += 1
-            reasons.append("Сжатие волатильности")
+    if body >= volatility * 0.6:
+        points += 1
+        reasons.append("Сильная свеча")
 
     if direction == "UP" and m15["score"] > 0:
         points += 1
-        reasons.append("Поддержка M15")
+        reasons.append("Подтверждение M15")
 
     if direction == "DOWN" and m15["score"] < 0:
         points += 1
-        reasons.append("Поддержка M15")
+        reasons.append("Подтверждение M15")
 
     if not direction or points < 3:
         return None
@@ -573,27 +486,20 @@ def detect_impulse(m5, m15):
     }
 
 
-# =========================================================
-# ГЛАВНЫЙ АНАЛИЗ
-# =========================================================
+# =====================================================
+# MARKET ANALYSIS
+# =====================================================
 
 def analyze_market():
     try:
-        raw = get_market()
-
-        h4_candles = aggregate_h4(raw["H1"])
-
-        if len(h4_candles) < 200:
-            raise RuntimeError(
-                "Недостаточно истории для анализа H4. "
-                "Нужно больше часовых свечей."
-            )
+        raw, live_price = get_market()
 
         frames = {
-            "M5": analyze_frame(raw["M5"]),
-            "M15": analyze_frame(raw["M15"]),
-            "H1": analyze_frame(raw["H1"]),
-            "H4": analyze_frame(h4_candles)
+            name: {
+                **analyze_frame(candles),
+                "candles": candles
+            }
+            for name, candles in raw.items()
         }
 
         m5 = frames["M5"]
@@ -611,58 +517,56 @@ def analyze_market():
         direction = "WAIT"
 
         if (
-            total >= 18
-            and m15["score"] >= 2
+            total >= 25
+            and m15["score"] >= 3
             and h1["score"] >= 3
             and h4["score"] >= 3
         ):
             direction = "BUY"
 
         elif (
-            total <= -18
-            and m15["score"] <= -2
+            total <= -25
+            and m15["score"] <= -3
             and h1["score"] <= -3
             and h4["score"] <= -3
         ):
             direction = "SELL"
 
-        price = m5["price"]
-        risk = 1.5 * m15["atr"]
+        atr_value = m15["atr"]
+        risk = atr_value * 1.5
 
-        sl = None
-        tp1 = None
-        tp2 = None
-        tp3 = None
+        sl = tp1 = tp2 = tp3 = None
 
         if direction == "BUY":
-            sl = price - risk
-            tp1 = price + risk
-            tp2 = price + risk * 2
-            tp3 = price + risk * 3
+            sl = live_price - risk
+            tp1 = live_price + risk
+            tp2 = live_price + risk * 2
+            tp3 = live_price + risk * 3
 
         elif direction == "SELL":
-            sl = price + risk
-            tp1 = price - risk
-            tp2 = price - risk * 2
-            tp3 = price - risk * 3
+            sl = live_price + risk
+            tp1 = live_price - risk
+            tp2 = live_price - risk * 2
+            tp3 = live_price - risk * 3
+
+        impulse = detect_impulse(m5, m15)
 
         return {
             "direction": direction,
-            "price": price,
+            "price": live_price,
             "score": total,
+            "atr": atr_value,
             "sl": sl,
             "tp1": tp1,
             "tp2": tp2,
             "tp3": tp3,
-            "atr": m15["atr"],
             "frames": frames,
-            "impulse": detect_impulse(m5, m15),
-            "news": analyze_news(),
+            "impulse": impulse,
             "error": None
         }
 
     except Exception as e:
-        log.exception("Ошибка анализа")
+        log.exception("Market analysis error")
 
         return {
             "direction": "WAIT",
@@ -670,16 +574,17 @@ def analyze_market():
         }
 
 
-# =========================================================
-# ФОРМАТ СИГНАЛА
-# =========================================================
+# =====================================================
+# MESSAGE FORMATTING
+# =====================================================
 
 def format_signal(r):
     if r.get("error"):
         return (
-            "🟡 GOLD AI PRO 10.0 — WAIT\n"
+            "🥇 GOLD AI PRO 10.0\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            "❌ НЕТ СВЕЖИХ НАДЁЖНЫХ ДАННЫХ\n\n"
+            "🟡 WAIT — ОЖИДАНИЕ\n\n"
+            "❌ НЕТ СВЕЖИХ ДАННЫХ\n"
             f"Причина: {r['error']}\n\n"
             "Сигнал по старой цене запрещён."
         )
@@ -694,8 +599,9 @@ def format_signal(r):
         "🥇 GOLD AI PRO 10.0 ELITE",
         "━━━━━━━━━━━━━━━━━━",
         titles[r["direction"]],
-        f"💰 Цена XAU/USD: {r['price']:.2f}",
-        f"📊 Баллы тренда: {r['score']:+d}",
+        "━━━━━━━━━━━━━━━━━━",
+        f"💰 BYBIT PRICE: {r['price']:.2f}",
+        f"📊 СИЛА ТРЕНДА: {r['score']:+d}",
         f"📏 ATR M15: {r['atr']:.2f}",
         "━━━━━━━━━━━━━━━━━━",
         "📡 АНАЛИЗ ТАЙМФРЕЙМОВ"
@@ -705,9 +611,9 @@ def format_signal(r):
         x = r["frames"][name]
 
         lines.append(
-            f"{name}: RSI {x['rsi']:.1f} | "
+            f"{name} | RSI {x['rsi']:.1f} | "
             f"EMA20 {x['ema20']:.2f} | "
-            f"Баллы {x['score']:+d}"
+            f"Оценка {x['score']:+d}"
         )
 
     if r["direction"] in ["BUY", "SELL"]:
@@ -721,31 +627,27 @@ def format_signal(r):
         ]
     else:
         lines.append(
-            "Подтверждения недостаточно. Ждём."
+            "Подтверждения недостаточно.\n"
+            "Не входить. Ждём лучшую точку."
         )
 
     lines += [
         "━━━━━━━━━━━━━━━━━━",
-        f"📰 НОВОСТНОЙ ФОН: {r['news']['bias']}",
-        f"📡 Источник: Twelve Data ({SYMBOL})",
-        "⚠️ Цена может отличаться от XAUUSD.s у брокера."
+        f"📡 ИСТОЧНИК: BYBIT {CATEGORY}/{SYMBOL}",
+        "⚠️ Анализ не гарантирует результат."
     ]
 
     return "\n".join(lines)
 
 
-# =========================================================
-# ФОРМАТ ИМПУЛЬСА
-# =========================================================
-
 def format_impulse(imp):
     if not imp:
         return (
-            "🟡 GOLD AI PRO — BIG IMPULSE\n"
+            "🚀 BIG IMPULSE DETECTOR\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            "Пока нет достаточных признаков сильного движения.\n\n"
+            "🟡 СИЛЬНЫЙ ИМПУЛЬС НЕ ПОДТВЕРЖДЁН.\n\n"
             "Мониторинг продолжается.\n"
-            "Ожидаем пробой и подтверждение."
+            "Ждём пробой и ускорение цены."
         )
 
     title = (
@@ -758,53 +660,47 @@ def format_impulse(imp):
         "🥇 GOLD AI PRO 10.0\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"{title}\n"
+        "━━━━━━━━━━━━━━━━━━\n"
         f"💰 Цена: {imp['price']:.2f}\n"
         f"⚡ Сила признаков: {imp['points']}/5\n\n"
         "ПРИЧИНЫ:\n"
         + "\n".join("• " + x for x in imp["reasons"])
-        + "\n\n⚠️ Возможный импульс, не гарантия движения."
+        + "\n\n⚠️ Предупреждение, не гарантия движения."
     )
 
 
-# =========================================================
-# ФОРМАТ НОВОСТЕЙ
-# =========================================================
-
 def format_news(n):
-    if n["error"]:
-        return (
-            "📰 GOLD NEWS INTELLIGENCE\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            "Новости временно недоступны:\n"
-            + n["error"]
-        )
-
     lines = [
         "📰 GOLD NEWS INTELLIGENCE",
         "━━━━━━━━━━━━━━━━━━",
-        "Оценка заголовков: " + n["bias"],
+        f"Оценка фона: {n['bias']}",
         ""
     ]
 
-    if not n["items"]:
-        lines.append("Новых заголовков не найдено.")
-
-    for item in n["items"][:8]:
-        lines.append("• " + item["title"])
+    if n["error"]:
+        lines.append("Новости временно недоступны.")
+        lines.append(n["error"])
+    else:
+        for item in n["items"][:8]:
+            lines.append("• " + item["title"])
 
     lines.append(
-        "\n⚠️ Заголовки не гарантируют направление рынка."
+        "\n⚠️ Анализ заголовков не предсказывает "
+        "будущую цену с гарантией."
     )
 
     return "\n".join(lines)
 
 
-# =========================================================
-# СОЗДАНИЕ СДЕЛКИ
-# =========================================================
+# =====================================================
+# TRADE CONTROL
+# =====================================================
 
 def create_trade(r):
     if r["direction"] not in ["BUY", "SELL"]:
+        return
+
+    if STATE.get("active_trade"):
         return
 
     STATE["active_trade"] = {
@@ -820,10 +716,6 @@ def create_trade(r):
     save_state()
 
 
-# =========================================================
-# КОНТРОЛЬ SL / TP
-# =========================================================
-
 def check_trade(price):
     trade = STATE.get("active_trade")
 
@@ -831,12 +723,12 @@ def check_trade(price):
         return []
 
     direction = trade["direction"]
+    hit = trade["hit"]
 
     if direction == "BUY":
         stopped = price <= trade["sl"]
         near = price <= (
-            trade["sl"]
-            + (trade["entry"] - trade["sl"]) * 0.2
+            trade["sl"] + (trade["entry"] - trade["sl"]) * 0.2
         )
 
         targets = [
@@ -848,8 +740,7 @@ def check_trade(price):
     else:
         stopped = price >= trade["sl"]
         near = price >= (
-            trade["sl"]
-            - (trade["sl"] - trade["entry"]) * 0.2
+            trade["sl"] - (trade["sl"] - trade["entry"]) * 0.2
         )
 
         targets = [
@@ -862,38 +753,36 @@ def check_trade(price):
 
     if stopped:
         alerts.append(
-            f"🛑 STOP LOSS достигнут. Цена: {price:.2f}"
+            f"🛑 STOP LOSS ДОСТИГНУТ!\nЦена: {price:.2f}"
         )
         STATE["active_trade"] = None
         save_state()
         return alerts
 
-    if near and "STOP_WARNING" not in trade["hit"]:
+    if near and "STOP_WARNING" not in hit:
         alerts.append(
-            "⚠️ ВНИМАНИЕ: цена приближается к STOP LOSS."
+            "⚠️ ВНИМАНИЕ! Цена приближается к STOP LOSS."
         )
-        trade["hit"].append("STOP_WARNING")
+        hit.append("STOP_WARNING")
 
     for label, reached in targets:
-        if reached and label not in trade["hit"]:
+        if reached and label not in hit:
             alerts.append(
-                f"🎯 {label} достигнут. Цена: {price:.2f}"
+                f"🎯 {label} ДОСТИГНУТ!\nЦена: {price:.2f}"
             )
-            trade["hit"].append(label)
+            hit.append(label)
 
-    if "TP3" in trade["hit"]:
-        alerts.append(
-            "🏆 TP3 достигнут. Сценарий завершён."
-        )
+    if "TP3" in hit:
+        alerts.append("🏆 TP3 ДОСТИГНУТ. СЦЕНАРИЙ ЗАВЕРШЁН.")
         STATE["active_trade"] = None
 
     save_state()
     return alerts
 
 
-# =========================================================
-# TELEGRAM ОБЩИЕ ФУНКЦИИ
-# =========================================================
+# =====================================================
+# TELEGRAM HANDLERS
+# =====================================================
 
 async def send(update, message):
     await update.effective_message.reply_text(
@@ -902,51 +791,41 @@ async def send(update, message):
     )
 
 
-async def start(update, context):
-    add_chat(update.effective_chat.id)
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    add_subscriber(update.effective_chat.id)
 
     await send(
         update,
         "🥇 GOLD AI PRO 10.0 ELITE\n"
         "━━━━━━━━━━━━━━━━━━\n"
-        "✅ Мониторинг рынка\n"
-        "✅ Анализ новостей\n"
+        "✅ BYBIT мониторинг\n"
+        "✅ BUY / SELL / WAIT\n"
+        "✅ Новости золота\n"
         "✅ Детектор импульсов\n"
-        "✅ Контроль SL / TP\n"
-        "✅ M5 / M15 / H1 / H4\n"
-        f"✅ Источник: Twelve Data {SYMBOL}\n\n"
-        "Выбери нужную команду."
+        "✅ Контроль STOP LOSS\n"
+        "✅ Контроль TP1 / TP2 / TP3\n"
+        "✅ M5 / M15 / H1 / H4\n\n"
+        "Выбирай команду ниже."
     )
 
 
-# =========================================================
-# КНОПКА СИГНАЛ
-# =========================================================
-
 async def signal(update, context):
-    add_chat(update.effective_chat.id)
+    add_subscriber(update.effective_chat.id)
 
-    await send(update, "🔎 ПРОВЕРЯЮ РЫНОК...")
+    await send(update, "🔎 ПРОВЕРЯЮ BYBIT...")
 
     r = await asyncio.to_thread(analyze_market)
 
     await send(update, format_signal(r))
 
-    if (
-        not r.get("error")
-        and r["direction"] in ["BUY", "SELL"]
-    ):
+    if not r.get("error"):
         create_trade(r)
 
 
-# =========================================================
-# КНОПКА ИМПУЛЬС
-# =========================================================
-
 async def impulse(update, context):
-    add_chat(update.effective_chat.id)
+    add_subscriber(update.effective_chat.id)
 
-    await send(update, "🚀 ПРОВЕРЯЮ ВОЗМОЖНЫЙ ИМПУЛЬС...")
+    await send(update, "🚀 АНАЛИЗИРУЮ ИМПУЛЬС...")
 
     r = await asyncio.to_thread(analyze_market)
 
@@ -956,33 +835,25 @@ async def impulse(update, context):
         await send(update, format_impulse(r["impulse"]))
 
 
-# =========================================================
-# КНОПКА НОВОСТИ
-# =========================================================
-
 async def news(update, context):
-    add_chat(update.effective_chat.id)
+    add_subscriber(update.effective_chat.id)
 
-    await send(update, "📰 АНАЛИЗИРУЮ НОВОСТИ...")
+    await send(update, "📰 ЗАГРУЖАЮ НОВОСТИ...")
 
     n = await asyncio.to_thread(analyze_news)
 
     await send(update, format_news(n))
 
 
-# =========================================================
-# МОЯ СДЕЛКА
-# =========================================================
-
 async def trade_status(update, context):
-    add_chat(update.effective_chat.id)
+    add_subscriber(update.effective_chat.id)
 
     t = STATE.get("active_trade")
 
     if not t:
         await send(
             update,
-            "🛡️ Нет активного сценария для контроля."
+            "🛡️ НЕТ АКТИВНОЙ СДЕЛКИ ДЛЯ КОНТРОЛЯ."
         )
         return
 
@@ -996,37 +867,27 @@ async def trade_status(update, context):
         f"TP1: {t['tp1']:.2f}\n"
         f"TP2: {t['tp2']:.2f}\n"
         f"TP3: {t['tp3']:.2f}\n"
-        "Достигнуто: "
-        + (", ".join(t["hit"]) or "нет")
+        f"Достигнуто: {', '.join(t['hit']) or 'нет'}"
     )
 
 
-# =========================================================
-# СТАТУС
-# =========================================================
-
 async def status(update, context):
-    add_chat(update.effective_chat.id)
+    add_subscriber(update.effective_chat.id)
 
     await send(
         update,
         "🥇 GOLD AI PRO 10.0\n"
         "━━━━━━━━━━━━━━━━━━\n"
-        f"Символ: {SYMBOL}\n"
-        f"Автопроверка: {SCAN_SECONDS} сек.\n"
-        "Таймфреймы: M5/M15/H1/H4\n"
-        "Источник: Twelve Data\n"
+        f"Биржа: BYBIT\n"
+        f"Категория: {CATEGORY}\n"
+        f"Инструмент: {SYMBOL}\n"
+        f"Интервал проверки: {SCAN_SECONDS} сек.\n"
+        "Таймфреймы: M5 / M15 / H1 / H4\n"
         "Новости: Google News RSS\n"
         "Импульсы: включены\n"
-        "Контроль SL/TP: включён\n"
-        f"Подписчиков: {len(STATE['subscribers'])}\n"
-        "Мониторинг: активен"
+        "Контроль SL / TP: включён"
     )
 
-
-# =========================================================
-# ОБРАБОТКА КНОПОК
-# =========================================================
 
 async def text_handler(update, context):
     text = (update.message.text or "").strip()
@@ -1036,7 +897,7 @@ async def text_handler(update, context):
         "🚀 ИМПУЛЬС": impulse,
         "📰 НОВОСТИ": news,
         "🛡️ МОЯ СДЕЛКА": trade_status,
-        "ℹ️ СТАТУС": status
+        "ℹ️ СТАТУС": status,
     }
 
     handler = routes.get(text)
@@ -1045,86 +906,80 @@ async def text_handler(update, context):
         await handler(update, context)
 
 
-# =========================================================
-# АВТОМАТИЧЕСКИЙ МОНИТОРИНГ
-# =========================================================
+# =====================================================
+# AUTOMATIC MONITOR
+# =====================================================
 
-async def auto_scan(context):
-    if not STATE["subscribers"]:
-        return
+async def monitor_loop(app):
+    while True:
+        try:
+            if STATE["subscribers"]:
+                r = await asyncio.to_thread(analyze_market)
 
-    log.info("Начало автоматического анализа")
+                if not r.get("error"):
+                    now = time.time()
+                    messages = []
 
-    r = await asyncio.to_thread(analyze_market)
+                    direction = r["direction"]
 
-    if r.get("error"):
-        log.warning(
-            "Нет свежих данных: %s",
-            r["error"]
-        )
-        return
+                    if direction in ["BUY", "SELL"]:
+                        if (
+                            STATE["last_signal"] != direction
+                            or now - STATE["last_signal_time"] >= 3600
+                        ):
+                            messages.append(format_signal(r))
 
-    now = time.time()
-    messages = []
+                            STATE["last_signal"] = direction
+                            STATE["last_signal_time"] = now
 
-    # Автоматические торговые сигналы.
-    if r["direction"] in ["BUY", "SELL"]:
-        if (
-            STATE["last_signal"] != r["direction"]
-            or now - STATE["last_signal_time"] > 3600
-        ):
-            messages.append(format_signal(r))
+                            create_trade(r)
 
-            STATE["last_signal"] = r["direction"]
-            STATE["last_signal_time"] = now
+                    impulse_result = r["impulse"]
 
-            if not STATE.get("active_trade"):
-                create_trade(r)
+                    if impulse_result:
+                        key = impulse_result["direction"]
 
-    # Автоматические предупреждения об импульсе.
-    imp = r["impulse"]
+                        if (
+                            STATE["last_impulse"] != key
+                            or now - STATE["last_impulse_time"] >= 1800
+                        ):
+                            messages.append(
+                                format_impulse(impulse_result)
+                            )
 
-    if imp:
-        key = imp["direction"]
+                            STATE["last_impulse"] = key
+                            STATE["last_impulse_time"] = now
 
-        if (
-            STATE["last_impulse"] != key
-            or now - STATE["last_impulse_time"] > 1800
-        ):
-            messages.append(format_impulse(imp))
+                    messages.extend(check_trade(r["price"]))
+                    save_state()
 
-            STATE["last_impulse"] = key
-            STATE["last_impulse_time"] = now
+                    for chat_id in list(STATE["subscribers"]):
+                        for message in messages:
+                            try:
+                                await app.bot.send_message(
+                                    chat_id=chat_id,
+                                    text=message
+                                )
+                            except Exception:
+                                log.exception(
+                                    "Telegram send error"
+                                )
 
-    # Проверка открытой сделки.
-    messages.extend(check_trade(r["price"]))
+                else:
+                    log.warning(
+                        "Monitoring: %s",
+                        r["error"]
+                    )
 
-    save_state()
+        except Exception:
+            log.exception("Monitor loop error")
 
-    for chat_id in list(STATE["subscribers"]):
-        for message in messages:
-            try:
-                await context.bot.send_message(
-                    chat_id=chat_id,
-                    text=message,
-                    reply_markup=KEYBOARD
-                )
-            except Exception:
-                log.exception(
-                    "Ошибка отправки сообщения в %s",
-                    chat_id
-                )
-
-    log.info(
-        "Анализ завершён: цена=%.2f направление=%s",
-        r["price"],
-        r["direction"]
-    )
+        await asyncio.sleep(SCAN_SECONDS)
 
 
-# =========================================================
-# ОБРАБОТЧИК ОШИБОК
-# =========================================================
+# =====================================================
+# ERROR HANDLER
+# =====================================================
 
 async def error_handler(update, context):
     log.error(
@@ -1132,36 +987,24 @@ async def error_handler(update, context):
         exc_info=context.error
     )
 
-    if update and update.effective_message:
-        try:
-            await update.effective_message.reply_text(
-                "⚠️ Ошибка обработки. Проверь Logs Render."
-            )
-        except Exception:
-            pass
 
+# =====================================================
+# SAFE ASYNC START
+# =====================================================
 
-# =========================================================
-# ЗАПУСК БОТА
-# =========================================================
-
-def main():
+async def main():
     if not BOT_TOKEN:
         raise RuntimeError(
-            "Добавь BOT_TOKEN в Render Environment"
+            "BOT_TOKEN не установлен в Render Environment"
         )
 
-    if not API_KEY:
-        raise RuntimeError(
-            "Добавь TWELVE_DATA_API_KEY в Render Environment"
-        )
+    if CATEGORY not in ("spot", "linear", "inverse"):
+        raise RuntimeError("Неверный BYBIT_CATEGORY")
 
-    log.info("====================================")
-    log.info("GOLD AI PRO %s STARTING", VERSION)
-    log.info("Symbol: %s", SYMBOL)
-    log.info("Scan interval: %s", SCAN_SECONDS)
-    log.info("Subscribers: %s", len(STATE["subscribers"]))
-    log.info("====================================")
+    log.info("GOLD AI PRO 10.0 starting")
+    log.info("Symbol: %s | Category: %s", SYMBOL, CATEGORY)
+
+    await asyncio.to_thread(check_symbol)
 
     app = Application.builder().token(BOT_TOKEN).build()
 
@@ -1181,29 +1024,42 @@ def main():
 
     app.add_error_handler(error_handler)
 
-    app.job_queue.run_repeating(
-        auto_scan,
-        interval=SCAN_SECONDS,
-        first=60,
-        name="gold_monitor"
+    await app.initialize()
+
+    # Удаляем webhook перед использованием polling
+    await app.bot.delete_webhook(drop_pending_updates=True)
+
+    await app.start()
+
+    if app.updater is None:
+        raise RuntimeError("Telegram updater недоступен")
+
+    await app.updater.start_polling(
+        drop_pending_updates=True
     )
 
-    log.info("Telegram bot is ready")
-    log.info("Automatic market monitoring scheduled")
+    log.info("Telegram polling started")
+    log.info("GOLD AI PRO 10.0 READY")
 
-    # Важно для совместимости с Python 3.14.
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
+    monitor_task = asyncio.create_task(
+        monitor_loop(app)
+    )
 
     try:
-        app.run_polling(
-            drop_pending_updates=True,
-            close_loop=False
-        )
+        await asyncio.Event().wait()
+
     finally:
-        if not loop.is_closed():
-            loop.close()
+        monitor_task.cancel()
+
+        try:
+            await monitor_task
+        except asyncio.CancelledError:
+            pass
+
+        await app.updater.stop()
+        await app.stop()
+        await app.shutdown()
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())
