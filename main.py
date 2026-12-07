@@ -1,7 +1,7 @@
 
 import os
-import json
 import time
+import json
 import asyncio
 import logging
 import requests
@@ -9,17 +9,21 @@ import xml.etree.ElementTree as ET
 
 from telegram import Update, ReplyKeyboardMarkup
 from telegram.ext import (
-    Application, CommandHandler, MessageHandler,
-    ContextTypes, filters
+    Application,
+    CommandHandler,
+    MessageHandler,
+    ContextTypes,
+    filters
 )
 
-# ==========================================
-# GOLD AI PRO 9.1 ELITE
-# ==========================================
+# =====================================================
+# GOLD AI PRO 9.2 ELITE
+# =====================================================
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+SYMBOL = os.getenv("GOLD_SYMBOL", "GC=F").strip()
 SCAN_SECONDS = max(300, int(os.getenv("SCAN_SECONDS", "300")))
-STATE_FILE = os.getenv("STATE_FILE", "gold_state.json")
+STATE_FILE = os.getenv("STATE_FILE", "/tmp/gold_state.json")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -28,7 +32,11 @@ logging.basicConfig(
 log = logging.getLogger("GOLD_AI_PRO")
 
 HTTP = requests.Session()
-HTTP.headers.update({"User-Agent": "Mozilla/5.0"})
+HTTP.headers.update({
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                  "AppleWebKit/537.36 Chrome/120.0 Safari/537.36",
+    "Accept": "application/json"
+})
 
 KEYBOARD = ReplyKeyboardMarkup(
     [
@@ -39,10 +47,10 @@ KEYBOARD = ReplyKeyboardMarkup(
     resize_keyboard=True
 )
 
-FRAMES = {
-    "M5":  {"interval": "5m",  "range": "5d", "max_age": 1500},
-    "M15": {"interval": "15m", "range": "1mo", "max_age": 2700},
-    "H1":  {"interval": "60m", "range": "6mo", "max_age": 7200},
+TIMEFRAMES = {
+    "M5":  {"interval": "5m",  "range": "5d",  "max_age": 1200},
+    "M15": {"interval": "15m", "range": "1mo", "max_age": 2400},
+    "H1":  {"interval": "60m", "range": "6mo", "max_age": 7200}
 }
 
 NEWS_URL = (
@@ -51,22 +59,22 @@ NEWS_URL = (
     "&hl=en-US&gl=US&ceid=US:en"
 )
 
-UP_WORDS = (
+UP_WORDS = [
     "dollar falls", "dollar weakens", "rate cut",
     "lower rates", "gold rises", "gold gains",
-    "safe haven", "yields fall"
-)
+    "yields fall", "safe haven"
+]
 
-DOWN_WORDS = (
+DOWN_WORDS = [
     "dollar rises", "dollar strengthens", "rate hike",
     "higher rates", "gold falls", "gold drops",
     "yields rise"
-)
+]
 
 
-# ==========================================
-# СОХРАНЕНИЕ СОСТОЯНИЯ
-# ==========================================
+# =====================================================
+# СОСТОЯНИЕ
+# =====================================================
 
 def load_state():
     try:
@@ -91,9 +99,10 @@ STATE = load_state()
 
 def save_state():
     try:
-        with open(STATE_FILE + ".tmp", "w", encoding="utf-8") as f:
-            json.dump(STATE, f, ensure_ascii=False, indent=2)
-        os.replace(STATE_FILE + ".tmp", STATE_FILE)
+        temp = STATE_FILE + ".tmp"
+        with open(temp, "w", encoding="utf-8") as f:
+            json.dump(STATE, f, ensure_ascii=False)
+        os.replace(temp, STATE_FILE)
     except Exception:
         log.exception("Ошибка сохранения состояния")
 
@@ -104,19 +113,22 @@ def add_chat(chat_id):
         save_state()
 
 
-# ==========================================
-# ПОЛУЧЕНИЕ КОТИРОВОК
-# ==========================================
+# =====================================================
+# ПОЛУЧЕНИЕ РЫНОЧНЫХ ДАННЫХ
+# =====================================================
 
 def fetch_candles(interval, period):
     errors = []
 
-    for host in (
+    for host in [
         "query1.finance.yahoo.com",
         "query2.finance.yahoo.com"
-    ):
+    ]:
         try:
-            url = f"https://{host}/v8/finance/chart/XAUUSD%3DX"
+            url = (
+                f"https://{host}/v8/finance/chart/"
+                f"{requests.utils.quote(SYMBOL, safe='')}"
+            )
 
             response = HTTP.get(
                 url,
@@ -131,9 +143,13 @@ def fetch_candles(interval, period):
             response.raise_for_status()
             payload = response.json()
 
-            results = payload.get("chart", {}).get("result")
+            chart = payload.get("chart", {})
+            if chart.get("error"):
+                raise RuntimeError(str(chart["error"]))
+
+            results = chart.get("result")
             if not results:
-                raise RuntimeError("Источник не вернул свечи")
+                raise RuntimeError("Нет результата от Yahoo")
 
             item = results[0]
             timestamps = item.get("timestamp") or []
@@ -141,11 +157,21 @@ def fetch_candles(interval, period):
 
             candles = []
 
+            opens = quote.get("open") or []
+            highs = quote.get("high") or []
+            lows = quote.get("low") or []
+            closes = quote.get("close") or []
+            volumes = quote.get("volume") or []
+
             for i, stamp in enumerate(timestamps):
-                close = quote["close"][i]
-                high = quote["high"][i]
-                low = quote["low"][i]
-                opn = quote["open"][i]
+                if i >= len(closes):
+                    continue
+
+                close = closes[i]
+                high = highs[i] if i < len(highs) else None
+                low = lows[i] if i < len(lows) else None
+                opn = opens[i] if i < len(opens) else None
+                volume = volumes[i] if i < len(volumes) else 0
 
                 if close is None or high is None or low is None:
                     continue
@@ -153,12 +179,10 @@ def fetch_candles(interval, period):
                 candles.append({
                     "time": int(stamp),
                     "open": float(opn if opn is not None else close),
-                    "close": float(close),
                     "high": float(high),
                     "low": float(low),
-                    "volume": float(
-                        (quote.get("volume") or [0] * len(timestamps))[i] or 0
-                    )
+                    "close": float(close),
+                    "volume": float(volume or 0)
                 })
 
             if len(candles) < 210:
@@ -166,13 +190,154 @@ def fetch_candles(interval, period):
                     f"Недостаточно свечей: {len(candles)}"
                 )
 
+            log.info(
+                "Получены котировки %s %s: %s свечей",
+                SYMBOL, interval, len(candles)
+            )
+
             return candles
 
         except Exception as e:
             errors.append(f"{host}: {e}")
 
-    raise RuntimeError("Нет доступа к котировкам: " + " | ".join(errors))
+    raise RuntimeError("Ошибка котировок: " + " | ".join(errors))
 
+
+def get_market():
+    result = {}
+
+    for name, cfg in TIMEFRAMES.items():
+        candles = fetch_candles(
+            cfg["interval"],
+            cfg["range"]
+        )
+
+        age = time.time() - candles[-1]["time"]
+
+        if age < -120:
+            raise RuntimeError(f"{name}: неверное время свечи")
+
+        if age > cfg["max_age"]:
+            raise RuntimeError(
+                f"{name}: данные устарели на {age / 60:.1f} минут"
+            )
+
+        result[name] = candles
+
+    return result
+
+
+# =====================================================
+# ИНДИКАТОРЫ
+# =====================================================
+
+def ema(values, period):
+    alpha = 2.0 / (period + 1)
+    output = [values[0]]
+
+    for value in values[1:]:
+        output.append(
+            alpha * value + (1 - alpha) * output[-1]
+        )
+
+    return output
+
+
+def rsi(values, period=14):
+    changes = [
+        values[i] - values[i - 1]
+        for i in range(1, len(values))
+    ]
+
+    gains = [max(x, 0) for x in changes]
+    losses = [max(-x, 0) for x in changes]
+
+    avg_gain = sum(gains[-period:]) / period
+    avg_loss = sum(losses[-period:]) / period
+
+    if avg_loss == 0:
+        return 100.0
+
+    if avg_gain == 0:
+        return 0.0
+
+    return 100 - 100 / (1 + avg_gain / avg_loss)
+
+
+def atr(candles, period=14):
+    values = []
+
+    for i in range(1, len(candles)):
+        current = candles[i]
+        previous = candles[i - 1]
+
+        values.append(max(
+            current["high"] - current["low"],
+            abs(current["high"] - previous["close"]),
+            abs(current["low"] - previous["close"])
+        ))
+
+    if len(values) < period:
+        raise RuntimeError("Недостаточно данных ATR")
+
+    return sum(values[-period:]) / period
+
+
+def macd(values):
+    fast = ema(values, 12)
+    slow = ema(values, 26)
+
+    line = [
+        fast[i] - slow[i]
+        for i in range(len(values))
+    ]
+
+    signal = ema(line, 9)
+
+    return line[-1], signal[-1]
+
+
+def analyze_frame(candles):
+    # Не используем незакрытую свечу.
+    closed = candles[:-1]
+
+    if len(closed) < 200:
+        raise RuntimeError("Недостаточно закрытых свечей")
+
+    closes = [x["close"] for x in closed]
+
+    price = closes[-1]
+    e20 = ema(closes, 20)[-1]
+    e50 = ema(closes, 50)[-1]
+    e200 = ema(closes, 200)[-1]
+
+    rv = rsi(closes)
+    mv, ms = macd(closes)
+
+    score = 0
+    score += 1 if price > e20 else -1
+    score += 1 if e20 > e50 else -1
+    score += 1 if e50 > e200 else -1
+    score += 1 if mv > ms else -1
+    score += 1 if rv > 55 else (-1 if rv < 45 else 0)
+
+    return {
+        "price": price,
+        "ema20": e20,
+        "ema50": e50,
+        "ema200": e200,
+        "rsi": rv,
+        "macd": mv,
+        "macd_signal": ms,
+        "atr": atr(closed),
+        "score": score,
+        "candles": closed
+    }
+
+
+# =====================================================
+# H4 ИЗ H1
+# =====================================================
 
 def aggregate_h4(h1):
     buckets = {}
@@ -205,179 +370,41 @@ def aggregate_h4(h1):
     ]
 
 
-def get_market():
-    market = {}
-
-    for name, cfg in FRAMES.items():
-        candles = fetch_candles(
-            cfg["interval"],
-            cfg["range"]
-        )
-
-        age = time.time() - candles[-1]["time"]
-
-        if age < -120 or age > cfg["max_age"]:
-            raise RuntimeError(
-                f"{name}: устаревшие данные ({age / 60:.1f} мин.)"
-            )
-
-        market[name] = candles
-
-    h4 = aggregate_h4(market["H1"])
-
-    if len(h4) < 200:
-        raise RuntimeError(
-            f"Недостаточно свечей H4: {len(h4)}"
-        )
-
-    market["H4"] = h4
-
-    return market
-
-
-# ==========================================
-# ИНДИКАТОРЫ
-# ==========================================
-
-def ema(values, period):
-    alpha = 2 / (period + 1)
-    result = [values[0]]
-
-    for value in values[1:]:
-        result.append(
-            alpha * value + (1 - alpha) * result[-1]
-        )
-
-    return result
-
-
-def rsi(values, period=14):
-    changes = [
-        values[i] - values[i - 1]
-        for i in range(1, len(values))
-    ]
-
-    gains = [max(x, 0) for x in changes]
-    losses = [max(-x, 0) for x in changes]
-
-    avg_gain = sum(gains[-period:]) / period
-    avg_loss = sum(losses[-period:]) / period
-
-    if avg_loss == 0:
-        return 100.0
-
-    return 100 - 100 / (1 + avg_gain / avg_loss)
-
-
-def atr(candles, period=14):
-    ranges = []
-
-    for i in range(1, len(candles)):
-        c = candles[i]
-        p = candles[i - 1]
-
-        ranges.append(max(
-            c["high"] - c["low"],
-            abs(c["high"] - p["close"]),
-            abs(c["low"] - p["close"])
-        ))
-
-    return sum(ranges[-period:]) / period
-
-
-def macd(values):
-    fast = ema(values, 12)
-    slow = ema(values, 26)
-
-    line = [
-        fast[i] - slow[i]
-        for i in range(len(values))
-    ]
-
-    signal = ema(line, 9)
-
-    return line[-1], signal[-1]
-
-
-def analyze_frame(candles):
-    closed = candles[:-1]
-
-    if len(closed) < 200:
-        raise RuntimeError("Недостаточно закрытых свечей")
-
-    closes = [c["close"] for c in closed]
-
-    price = closes[-1]
-    e20 = ema(closes, 20)[-1]
-    e50 = ema(closes, 50)[-1]
-    e200 = ema(closes, 200)[-1]
-
-    rv = rsi(closes)
-    mv, ms = macd(closes)
-
-    score = 0
-    score += 1 if price > e20 else -1
-    score += 1 if e20 > e50 else -1
-    score += 1 if e50 > e200 else -1
-    score += 1 if mv > ms else -1
-    score += 1 if rv > 55 else (-1 if rv < 45 else 0)
-
-    return {
-        "price": price,
-        "ema20": e20,
-        "ema50": e50,
-        "ema200": e200,
-        "rsi": rv,
-        "macd": mv,
-        "macd_signal": ms,
-        "atr": atr(closed),
-        "score": score,
-        "candles": closed
-    }
-
-
-# ==========================================
-# АНАЛИЗ НОВОСТЕЙ
-# ==========================================
-
-def fetch_news():
-    response = HTTP.get(NEWS_URL, timeout=20)
-    response.raise_for_status()
-
-    root = ET.fromstring(response.content)
-    items = []
-
-    for node in root.findall(".//item")[:12]:
-        title = node.findtext("title", "")
-
-        if title:
-            items.append({
-                "title": title,
-                "date": node.findtext("pubDate", ""),
-                "link": node.findtext("link", "")
-            })
-
-    return items
-
+# =====================================================
+# НОВОСТИ
+# =====================================================
 
 def analyze_news():
     try:
-        items = fetch_news()
+        response = HTTP.get(NEWS_URL, timeout=20)
+        response.raise_for_status()
+
+        root = ET.fromstring(response.content)
+        items = []
+
+        for node in root.findall(".//item")[:12]:
+            title = node.findtext("title", "")
+            if title:
+                items.append({
+                    "title": title,
+                    "date": node.findtext("pubDate", ""),
+                    "link": node.findtext("link", "")
+                })
+
         up = 0
         down = 0
 
         for item in items:
             title = item["title"].lower()
-
-            up += sum(word in title for word in UP_WORDS)
-            down += sum(word in title for word in DOWN_WORDS)
+            up += sum(x in title for x in UP_WORDS)
+            down += sum(x in title for x in DOWN_WORDS)
 
         if up > down:
-            bias = "ВОЗМОЖНО ПОДДЕРЖИВАЕТ ЗОЛОТО"
+            bias = "ПОТЕНЦИАЛЬНО ВВЕРХ"
         elif down > up:
-            bias = "ВОЗМОЖНО ДАВИТ НА ЗОЛОТО"
+            bias = "ПОТЕНЦИАЛЬНО ВНИЗ"
         else:
-            bias = "СМЕШАННО / НЕЙТРАЛЬНО"
+            bias = "НЕЙТРАЛЬНО / СМЕШАННО"
 
         return {
             "items": items,
@@ -386,6 +413,7 @@ def analyze_news():
         }
 
     except Exception as e:
+        log.warning("Новости недоступны: %s", e)
         return {
             "items": [],
             "bias": "НЕТ ДАННЫХ",
@@ -393,9 +421,9 @@ def analyze_news():
         }
 
 
-# ==========================================
-# ДЕТЕКТОР ИМПУЛЬСОВ
-# ==========================================
+# =====================================================
+# ДЕТЕКТОР ИМПУЛЬСА
+# =====================================================
 
 def detect_impulse(m5, m15):
     candles = m5["candles"]
@@ -406,8 +434,12 @@ def detect_impulse(m5, m15):
     last = candles[-1]
     previous = candles[-2]
 
-    high = max(x["high"] for x in candles[-21:-1])
-    low = min(x["low"] for x in candles[-21:-1])
+    recent_high = max(
+        x["high"] for x in candles[-21:-1]
+    )
+    recent_low = min(
+        x["low"] for x in candles[-21:-1]
+    )
 
     movement = last["close"] - previous["close"]
     volatility = m5["atr"]
@@ -419,12 +451,12 @@ def detect_impulse(m5, m15):
     points = 0
     reasons = []
 
-    if last["close"] > high:
+    if last["close"] > recent_high:
         direction = "UP"
         points += 2
         reasons.append("Пробой локального максимума")
 
-    elif last["close"] < low:
+    elif last["close"] < recent_low:
         direction = "DOWN"
         points += 2
         reasons.append("Пробой локального минимума")
@@ -436,19 +468,20 @@ def detect_impulse(m5, m15):
         if direction is None:
             direction = "UP" if movement > 0 else "DOWN"
 
-    recent = [
+    recent_ranges = [
         x["high"] - x["low"]
         for x in candles[-7:-1]
     ]
 
-    older = [
+    old_ranges = [
         x["high"] - x["low"]
         for x in candles[-25:-7]
     ]
 
-    if recent and older:
-        if sum(recent) / len(recent) < 0.8 * (
-            sum(older) / len(older)
+    if recent_ranges and old_ranges:
+        if (
+            sum(recent_ranges) / len(recent_ranges)
+            < 0.8 * sum(old_ranges) / len(old_ranges)
         ):
             points += 1
             reasons.append("Сжатие волатильности")
@@ -472,17 +505,26 @@ def detect_impulse(m5, m15):
     }
 
 
-# ==========================================
-# ГЛАВНЫЙ АНАЛИЗ РЫНКА
-# ==========================================
+# =====================================================
+# ПОЛНЫЙ АНАЛИЗ
+# =====================================================
 
 def analyze_market():
     try:
-        market = get_market()
+        raw = get_market()
+
+        h4_candles = aggregate_h4(raw["H1"])
+
+        if len(h4_candles) < 200:
+            raise RuntimeError(
+                "Недостаточно истории для анализа H4"
+            )
 
         frames = {
-            name: analyze_frame(candles)
-            for name, candles in market.items()
+            "M5": analyze_frame(raw["M5"]),
+            "M15": analyze_frame(raw["M15"]),
+            "H1": analyze_frame(raw["H1"]),
+            "H4": analyze_frame(h4_candles)
         }
 
         m5 = frames["M5"]
@@ -490,7 +532,7 @@ def analyze_market():
         h1 = frames["H1"]
         h4 = frames["H4"]
 
-        score = (
+        total = (
             m5["score"]
             + 2 * m15["score"]
             + 3 * h1["score"]
@@ -500,7 +542,7 @@ def analyze_market():
         direction = "WAIT"
 
         if (
-            score >= 18
+            total >= 18
             and m15["score"] >= 2
             and h1["score"] >= 3
             and h4["score"] >= 3
@@ -508,7 +550,7 @@ def analyze_market():
             direction = "BUY"
 
         elif (
-            score <= -18
+            total <= -18
             and m15["score"] <= -2
             and h1["score"] <= -3
             and h4["score"] <= -3
@@ -523,19 +565,19 @@ def analyze_market():
         if direction == "BUY":
             sl = price - risk
             tp1 = price + risk
-            tp2 = price + 2 * risk
-            tp3 = price + 3 * risk
+            tp2 = price + risk * 2
+            tp3 = price + risk * 3
 
         elif direction == "SELL":
             sl = price + risk
             tp1 = price - risk
-            tp2 = price - 2 * risk
-            tp3 = price - 3 * risk
+            tp2 = price - risk * 2
+            tp3 = price - risk * 3
 
         return {
             "direction": direction,
             "price": price,
-            "score": score,
+            "score": total,
             "sl": sl,
             "tp1": tp1,
             "tp2": tp2,
@@ -548,45 +590,45 @@ def analyze_market():
         }
 
     except Exception as e:
-        log.exception("Ошибка анализа рынка")
+        log.exception("Ошибка анализа")
         return {
             "direction": "WAIT",
             "error": str(e)
         }
 
 
-# ==========================================
-# ФОРМАТ СИГНАЛА
-# ==========================================
+# =====================================================
+# СООБЩЕНИЯ
+# =====================================================
 
 def format_signal(r):
     if r.get("error"):
         return (
-            "🟡 GOLD AI PRO 9.1 — WAIT\n"
+            "🟡 GOLD AI PRO 9.2 — WAIT\n"
             "━━━━━━━━━━━━━━━━━━\n"
             "❌ НЕТ СВЕЖИХ ДАННЫХ\n"
             f"Причина: {r['error']}\n"
             "Сигнал по старой цене запрещён."
         )
 
-    names = {
+    titles = {
         "BUY": "🟢 BUY — ПОКУПКА",
         "SELL": "🔴 SELL — ПРОДАЖА",
         "WAIT": "🟡 WAIT — ОЖИДАНИЕ"
     }
 
     lines = [
-        "🥇 GOLD AI PRO 9.1 ELITE",
+        "🥇 GOLD AI PRO 9.2 ELITE",
         "━━━━━━━━━━━━━━━━━━",
-        names[r["direction"]],
-        f"💰 Цена-ориентир: {r['price']:.2f}",
+        titles[r["direction"]],
+        f"💰 Цена: {r['price']:.2f}",
         f"📊 Баллы тренда: {r['score']:+d}",
         f"📏 ATR M15: {r['atr']:.2f}",
         "━━━━━━━━━━━━━━━━━━",
-        "📡 ТАЙМФРЕЙМЫ"
+        "📡 АНАЛИЗ ТАЙМФРЕЙМОВ"
     ]
 
-    for name in ("M5", "M15", "H1", "H4"):
+    for name in ["M5", "M15", "H1", "H4"]:
         x = r["frames"][name]
         lines.append(
             f"{name}: RSI {x['rsi']:.1f} | "
@@ -594,7 +636,7 @@ def format_signal(r):
             f"баллы {x['score']:+d}"
         )
 
-    if r["direction"] in ("BUY", "SELL"):
+    if r["direction"] in ["BUY", "SELL"]:
         lines += [
             "━━━━━━━━━━━━━━━━━━",
             f"ENTRY: {r['price']:.2f}",
@@ -604,13 +646,15 @@ def format_signal(r):
             f"TP3: {r['tp3']:.2f}"
         ]
     else:
-        lines.append("Подтверждения недостаточно. Ожидаем.")
+        lines.append(
+            "Подтверждения недостаточно. Ждём."
+        )
 
     lines += [
         "━━━━━━━━━━━━━━━━━━",
         f"📰 ФОН НОВОСТЕЙ: {r['news']['bias']}",
-        "Источник: Yahoo XAUUSD=X",
-        "⚠️ Не точная котировка XAUUSD.s."
+        f"📡 Источник: Yahoo {SYMBOL}",
+        "⚠️ Это фьючерсный ориентир, не точная цена XAUUSD.s."
     ]
 
     return "\n".join(lines)
@@ -621,8 +665,8 @@ def format_impulse(imp):
         return (
             "🟡 BIG IMPULSE DETECTOR\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            "Сильных подтверждений импульса пока нет.\n"
-            "Наблюдение продолжается."
+            "Пока нет достаточных признаков сильного движения.\n"
+            "Мониторинг продолжается."
         )
 
     title = (
@@ -632,23 +676,50 @@ def format_impulse(imp):
     )
 
     return (
-        "🥇 GOLD AI PRO 9.1\n"
+        "🥇 GOLD AI PRO 9.2\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"{title}\n"
         f"💰 Цена: {imp['price']:.2f}\n"
-        f"⚡ Баллы признаков: {imp['points']}/5\n"
+        f"⚡ Сила признаков: {imp['points']}/5\n"
         "Причины:\n"
         + "\n".join("• " + x for x in imp["reasons"])
         + "\n⚠️ Это предупреждение, не гарантия."
     )
 
 
-# ==========================================
-# КОНТРОЛЬ СДЕЛКИ
-# ==========================================
+def format_news(n):
+    if n["error"]:
+        return (
+            "📰 GOLD NEWS INTELLIGENCE\n"
+            "Новости временно недоступны:\n"
+            + n["error"]
+        )
+
+    lines = [
+        "📰 GOLD NEWS INTELLIGENCE",
+        "━━━━━━━━━━━━━━━━━━",
+        "Оценка заголовков: " + n["bias"],
+        ""
+    ]
+
+    lines.extend(
+        "• " + item["title"]
+        for item in n["items"][:8]
+    )
+
+    lines.append(
+        "\n⚠️ Заголовки не предсказывают рынок с гарантией."
+    )
+
+    return "\n".join(lines)
+
+
+# =====================================================
+# КОНТРОЛЬ SL И TP
+# =====================================================
 
 def create_trade(r):
-    if r["direction"] not in ("BUY", "SELL"):
+    if r["direction"] not in ["BUY", "SELL"]:
         return
 
     STATE["active_trade"] = {
@@ -658,8 +729,7 @@ def create_trade(r):
         "tp1": r["tp1"],
         "tp2": r["tp2"],
         "tp3": r["tp3"],
-        "hit": [],
-        "created": time.time()
+        "hit": []
     }
 
     save_state()
@@ -676,8 +746,7 @@ def check_trade(price):
     if direction == "BUY":
         stopped = price <= trade["sl"]
         near = price <= (
-            trade["sl"]
-            + (trade["entry"] - trade["sl"]) * 0.2
+            trade["sl"] + (trade["entry"] - trade["sl"]) * 0.2
         )
 
         targets = [
@@ -689,8 +758,7 @@ def check_trade(price):
     else:
         stopped = price >= trade["sl"]
         near = price >= (
-            trade["sl"]
-            - (trade["sl"] - trade["entry"]) * 0.2
+            trade["sl"] - (trade["sl"] - trade["entry"]) * 0.2
         )
 
         targets = [
@@ -728,9 +796,9 @@ def check_trade(price):
     return alerts
 
 
-# ==========================================
-# TELEGRAM КОМАНДЫ
-# ==========================================
+# =====================================================
+# TELEGRAM
+# =====================================================
 
 async def send(update, message):
     await update.effective_message.reply_text(
@@ -744,12 +812,14 @@ async def start(update, context):
 
     await send(
         update,
-        "🥇 GOLD AI PRO 9.1 ELITE\n\n"
+        "🥇 GOLD AI PRO 9.2 ELITE\n"
+        "━━━━━━━━━━━━━━━━━━\n"
         "✅ Мониторинг рынка включён\n"
         "✅ Анализ новостей включён\n"
         "✅ Детектор импульсов включён\n"
         "✅ Контроль SL / TP включён\n"
-        "✅ M5 / M15 / H1 / H4\n\n"
+        "✅ M5 / M15 / H1 / H4\n"
+        f"✅ Источник: Yahoo {SYMBOL}\n\n"
         "Выбери нужную команду."
     )
 
@@ -757,72 +827,45 @@ async def start(update, context):
 async def signal(update, context):
     add_chat(update.effective_chat.id)
 
-    await send(update, "🔎 Проверяю рынок...")
+    await send(update, "🔎 ПРОВЕРЯЮ РЫНОК...")
 
-    result = await asyncio.to_thread(analyze_market)
+    r = await asyncio.to_thread(analyze_market)
 
-    await send(update, format_signal(result))
+    await send(update, format_signal(r))
 
-    if (
-        not result.get("error")
-        and result["direction"] in ("BUY", "SELL")
-    ):
-        create_trade(result)
+    if not r.get("error") and r["direction"] in ["BUY", "SELL"]:
+        create_trade(r)
 
 
 async def impulse(update, context):
     add_chat(update.effective_chat.id)
 
-    await send(update, "🚀 Проверяю признаки импульса...")
+    await send(update, "🚀 ПРОВЕРЯЮ ИМПУЛЬС...")
 
-    result = await asyncio.to_thread(analyze_market)
+    r = await asyncio.to_thread(analyze_market)
 
-    if result.get("error"):
-        await send(update, format_signal(result))
+    if r.get("error"):
+        await send(update, format_signal(r))
     else:
-        await send(update, format_impulse(result["impulse"]))
+        await send(update, format_impulse(r["impulse"]))
 
 
 async def news(update, context):
     add_chat(update.effective_chat.id)
 
-    await send(update, "📰 Загружаю новости...")
+    await send(update, "📰 ЗАГРУЖАЮ НОВОСТИ...")
 
-    result = await asyncio.to_thread(analyze_news)
+    n = await asyncio.to_thread(analyze_news)
 
-    if result["error"]:
-        await send(
-            update,
-            "Новости временно недоступны:\n"
-            + result["error"]
-        )
-        return
-
-    lines = [
-        "📰 GOLD NEWS INTELLIGENCE",
-        "━━━━━━━━━━━━━━━━━━",
-        "Оценка заголовков: " + result["bias"],
-        ""
-    ]
-
-    lines.extend(
-        "• " + item["title"]
-        for item in result["items"][:8]
-    )
-
-    lines.append(
-        "\n⚠️ Заголовки не гарантируют направление цены."
-    )
-
-    await send(update, "\n".join(lines))
+    await send(update, format_news(n))
 
 
 async def trade_status(update, context):
     add_chat(update.effective_chat.id)
 
-    trade = STATE.get("active_trade")
+    t = STATE.get("active_trade")
 
-    if not trade:
+    if not t:
         await send(
             update,
             "🛡️ Нет активного сценария для контроля."
@@ -832,14 +875,13 @@ async def trade_status(update, context):
     await send(
         update,
         "🛡️ SMART TRADE MONITOR\n"
-        f"Направление: {trade['direction']}\n"
-        f"ENTRY: {trade['entry']:.2f}\n"
-        f"SL: {trade['sl']:.2f}\n"
-        f"TP1: {trade['tp1']:.2f}\n"
-        f"TP2: {trade['tp2']:.2f}\n"
-        f"TP3: {trade['tp3']:.2f}\n"
-        "Достигнуто: "
-        + (", ".join(trade["hit"]) or "нет")
+        f"Направление: {t['direction']}\n"
+        f"ENTRY: {t['entry']:.2f}\n"
+        f"SL: {t['sl']:.2f}\n"
+        f"TP1: {t['tp1']:.2f}\n"
+        f"TP2: {t['tp2']:.2f}\n"
+        f"TP3: {t['tp3']:.2f}\n"
+        "Достигнуто: " + (", ".join(t["hit"]) or "нет")
     )
 
 
@@ -848,14 +890,15 @@ async def status(update, context):
 
     await send(
         update,
-        "🥇 GOLD AI PRO 9.1\n"
+        "🥇 GOLD AI PRO 9.2\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"Символ: {SYMBOL}\n"
         f"Автопроверка: {SCAN_SECONDS} секунд\n"
         "Таймфреймы: M5/M15/H1/H4\n"
         "Новости: Google News RSS\n"
         "Импульсы: включены\n"
         "Контроль SL/TP: включён\n"
-        "Цена: Yahoo XAUUSD=X\n"
-        "Точная цена XAUUSD.s не подтверждена."
+        "Источник не является точной котировкой XAUUSD.s."
     )
 
 
@@ -876,40 +919,37 @@ async def text_handler(update, context):
         await handler(update, context)
 
 
-# ==========================================
+# =====================================================
 # АВТОМАТИЧЕСКИЙ МОНИТОРИНГ
-# ==========================================
+# =====================================================
 
 async def auto_scan(context):
     if not STATE["subscribers"]:
         return
 
-    result = await asyncio.to_thread(analyze_market)
+    r = await asyncio.to_thread(analyze_market)
 
-    if result.get("error"):
-        log.warning(
-            "Нет свежих котировок: %s",
-            result["error"]
-        )
+    if r.get("error"):
+        log.warning("Нет свежих данных: %s", r["error"])
         return
 
     now = time.time()
     messages = []
 
-    if result["direction"] in ("BUY", "SELL"):
+    if r["direction"] in ["BUY", "SELL"]:
         if (
-            STATE["last_signal"] != result["direction"]
+            STATE["last_signal"] != r["direction"]
             or now - STATE["last_signal_time"] > 3600
         ):
-            messages.append(format_signal(result))
+            messages.append(format_signal(r))
 
-            STATE["last_signal"] = result["direction"]
+            STATE["last_signal"] = r["direction"]
             STATE["last_signal_time"] = now
 
             if not STATE.get("active_trade"):
-                create_trade(result)
+                create_trade(r)
 
-    imp = result["impulse"]
+    imp = r["impulse"]
 
     if imp:
         key = imp["direction"]
@@ -923,7 +963,7 @@ async def auto_scan(context):
             STATE["last_impulse"] = key
             STATE["last_impulse_time"] = now
 
-    messages.extend(check_trade(result["price"]))
+    messages.extend(check_trade(r["price"]))
     save_state()
 
     for chat_id in list(STATE["subscribers"]):
@@ -934,47 +974,43 @@ async def auto_scan(context):
                     text=message
                 )
             except Exception:
-                log.exception(
-                    "Не удалось отправить сообщение: %s",
-                    chat_id
-                )
+                log.exception("Ошибка отправки сообщения")
 
 
-# ==========================================
-# ОБРАБОТКА ОШИБОК
-# ==========================================
+# =====================================================
+# ОШИБКИ
+# =====================================================
 
 async def error_handler(update, context):
     log.error(
-        "Ошибка Telegram",
+        "Telegram error",
         exc_info=context.error
     )
 
     if update and update.effective_message:
         try:
             await update.effective_message.reply_text(
-                "⚠️ Ошибка обработки команды. "
-                "Проверь Logs Render."
+                "⚠️ Ошибка. Проверь Logs Render."
             )
         except Exception:
             pass
 
 
-# ==========================================
+# =====================================================
 # ЗАПУСК
-# ==========================================
+# =====================================================
 
 def main():
     if not BOT_TOKEN:
         raise RuntimeError(
-            "Не задан BOT_TOKEN в Render Environment"
+            "Добавь BOT_TOKEN в Environment Render"
         )
 
-    app = (
-        Application.builder()
-        .token(BOT_TOKEN)
-        .build()
-    )
+    log.info("GOLD AI PRO 9.2 starting")
+    log.info("Gold symbol: %s", SYMBOL)
+    log.info("Scan interval: %s", SCAN_SECONDS)
+
+    app = Application.builder().token(BOT_TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("signal", signal))
@@ -996,17 +1032,10 @@ def main():
         auto_scan,
         interval=SCAN_SECONDS,
         first=60,
-        name="gold_market_monitor"
+        name="gold_monitor"
     )
 
-    log.info(
-        "GOLD AI PRO 9.1 запущен. Интервал: %s",
-        SCAN_SECONDS
-    )
-
-    log.warning(
-        "Для этого токена должен работать только один polling-процесс."
-    )
+    log.info("Telegram bot is ready")
 
     app.run_polling(drop_pending_updates=True)
 
