@@ -1,4 +1,3 @@
-
 import os
 import time
 import json
@@ -7,6 +6,7 @@ import asyncio
 import threading
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import requests
 
@@ -107,6 +107,36 @@ DOWN_WORDS = [
 
 STATE_LOCK = threading.Lock()
 
+# =========================================================
+# !!! ДОБАВЛЕНО: KEEP-ALIVE СЕРВЕР ДЛЯ RENDER !!!
+# Render как Web Service ждёт, что программа откроет PORT.
+# Если порт не открыт - Render пишет Timed Out и убивает бота.
+# Этот маленький сервер просто отвечает "OK" на пинги Render.
+# =========================================================
+
+class KeepAliveHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.end_headers()
+        self.wfile.write(b"GOLD AI PRO is alive")
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.end_headers()
+
+    def log_message(self, format, *args):
+        return
+
+def start_keep_alive_server():
+    port = int(os.getenv("PORT", "10000"))
+    try:
+        server = ThreadingHTTPServer(("0.0.0.0", port), KeepAliveHandler)
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        log.info("Keep-alive server on port %s", port)
+    except Exception as e:
+        log.warning("Keep-alive server failed: %s", e)
 
 # =========================================================
 # СОСТОЯНИЕ
@@ -130,9 +160,7 @@ def load_state():
 
     return data
 
-
 STATE = load_state()
-
 
 def save_state():
     with STATE_LOCK:
@@ -147,14 +175,12 @@ def save_state():
         except Exception:
             log.exception("STATE SAVE ERROR")
 
-
 def add_chat(chat_id):
     with STATE_LOCK:
         if chat_id not in STATE["subscribers"]:
             STATE["subscribers"].append(chat_id)
 
     save_state()
-
 
 # =========================================================
 # ПОЛУЧЕНИЕ КОТИРОВОК TWELVE DATA
@@ -243,7 +269,6 @@ def fetch_candles(interval, outputsize):
 
     return candles
 
-
 def get_market():
     result = {}
 
@@ -270,7 +295,6 @@ def get_market():
 
     return result
 
-
 # =========================================================
 # ИНДИКАТОРЫ
 # =========================================================
@@ -288,7 +312,6 @@ def ema(values, period):
         )
 
     return result
-
 
 def rsi(values, period=14):
     if len(values) < period + 1:
@@ -312,7 +335,6 @@ def rsi(values, period=14):
 
     return 100 - (100 / (1 + rs))
 
-
 def atr(candles, period=14):
     values = []
 
@@ -331,7 +353,6 @@ def atr(candles, period=14):
 
     return sum(values[-period:]) / period
 
-
 def macd(values):
     fast = ema(values, 12)
     slow = ema(values, 26)
@@ -345,14 +366,11 @@ def macd(values):
 
     return line[-1], signal[-1]
 
-
 # =========================================================
 # АНАЛИЗ ТАЙМФРЕЙМА
 # =========================================================
 
 def analyze_frame(candles):
-    # Последнюю свечу исключаем:
-    # она может быть ещё не закрыта.
     closed = candles[:-1]
 
     if len(closed) < 200:
@@ -394,7 +412,6 @@ def analyze_frame(candles):
         "candles": closed
     }
 
-
 # =========================================================
 # H4 ИЗ H1
 # =========================================================
@@ -428,7 +445,6 @@ def aggregate_h4(h1):
         for k in sorted(buckets)
         if k < current
     ]
-
 
 # =========================================================
 # НОВОСТИ
@@ -487,7 +503,6 @@ def analyze_news():
             "bias": "НЕТ ДАННЫХ",
             "error": str(e)
         }
-
 
 # =========================================================
 # ДЕТЕКТОР ИМПУЛЬСА
@@ -572,7 +587,6 @@ def detect_impulse(m5, m15):
         "price": last["close"],
         "reasons": reasons
     }
-
 
 # =========================================================
 # ПОЛНЫЙ АНАЛИЗ РЫНКА
@@ -668,7 +682,6 @@ def analyze_market():
             "error": str(e)
         }
 
-
 # =========================================================
 # ФОРМАТ СИГНАЛА
 # =========================================================
@@ -737,7 +750,6 @@ def format_signal(r):
 
     return "\n".join(lines)
 
-
 # =========================================================
 # ФОРМАТ ИМПУЛЬСА
 # =========================================================
@@ -773,7 +785,6 @@ def format_impulse(imp):
         "⚠️ Возможное движение, не гарантия."
     )
 
-
 # =========================================================
 # ФОРМАТ НОВОСТЕЙ
 # =========================================================
@@ -807,7 +818,6 @@ def format_news(n):
 
     return "\n".join(lines)
 
-
 # =========================================================
 # КОНТРОЛЬ СДЕЛКИ
 # =========================================================
@@ -828,7 +838,6 @@ def create_trade(r):
         }
 
     save_state()
-
 
 def check_trade(price):
     with STATE_LOCK:
@@ -901,7 +910,6 @@ def check_trade(price):
 
         return alerts
 
-
 # =========================================================
 # TELEGRAM: ОТПРАВКА
 # =========================================================
@@ -911,7 +919,6 @@ async def send(update, message):
         message,
         reply_markup=KEYBOARD
     )
-
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     add_chat(update.effective_chat.id)
@@ -932,7 +939,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Выбери нужную команду."
     )
 
-
 async def signal(update, context):
     add_chat(update.effective_chat.id)
 
@@ -947,7 +953,6 @@ async def signal(update, context):
         and r["direction"] in ["BUY", "SELL"]
     ):
         create_trade(r)
-
 
 async def impulse(update, context):
     add_chat(update.effective_chat.id)
@@ -964,7 +969,6 @@ async def impulse(update, context):
             format_impulse(r["impulse"])
         )
 
-
 async def news(update, context):
     add_chat(update.effective_chat.id)
 
@@ -973,7 +977,6 @@ async def news(update, context):
     n = await asyncio.to_thread(analyze_news)
 
     await send(update, format_news(n))
-
 
 async def trade_status(update, context):
     add_chat(update.effective_chat.id)
@@ -1005,7 +1008,6 @@ async def trade_status(update, context):
         + (", ".join(t["hit"]) or "нет")
     )
 
-
 async def status(update, context):
     add_chat(update.effective_chat.id)
 
@@ -1023,7 +1025,6 @@ async def status(update, context):
         "Сигналы по старой цене: запрещены."
     )
 
-
 async def text_handler(update, context):
     text = (update.message.text or "").strip()
 
@@ -1039,7 +1040,6 @@ async def text_handler(update, context):
 
     if handler:
         await handler(update, context)
-
 
 # =========================================================
 # АВТОМОНИТОРИНГ
@@ -1121,7 +1121,6 @@ async def auto_scan(context):
                     chat_id
                 )
 
-
 # =========================================================
 # ОБРАБОТКА ОШИБОК
 # =========================================================
@@ -1140,13 +1139,14 @@ async def error_handler(update, context):
         except Exception:
             pass
 
-
 # =========================================================
 # ЗАПУСК
-# ВАЖНО: НЕТ asyncio.run()
 # =========================================================
 
 def main():
+    # !!! ДОБАВЛЕНО: запускаем keep-alive ДО всего остального !!!
+    start_keep_alive_server()
+
     if not BOT_TOKEN:
         raise RuntimeError(
             "Добавь BOT_TOKEN в Render Environment"
@@ -1195,13 +1195,10 @@ def main():
 
     log.info("Telegram polling starting")
 
-    # Запускаем polling напрямую, без asyncio.run().
-    # Это исправляет ошибку event loop из предыдущей версии.
     app.run_polling(
         drop_pending_updates=True,
         stop_signals=None
     )
-
 
 if __name__ == "__main__":
     main()
