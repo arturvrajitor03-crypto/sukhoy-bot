@@ -1,127 +1,55 @@
 
-# ============================================================
-# GOLD AI PRO 15.0 ELITE
-# Telegram Gold Signal Bot
-# Python 3.10+
-# Install: pip install requests
-#
-# Data: Bybit XAUUSDT linear futures
-# Timeframes: M15 + H1
-# Signals: BUY / SELL / WAIT
-# Entry / SL / TP1 / TP2 / TP3
-# Telegram polling + automatic signal monitoring
-# ============================================================
-
 import os
 import time
 import json
 import logging
 import requests
-
-from datetime import datetime, timezone
 from pathlib import Path
+from datetime import datetime, timezone
 
-# ================= CONFIG =================
+# ======================================
+# GOLD AI PRO 16.0
+# FREE BYBIT DATA
+# Telegram signal bot
+# ======================================
 
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "ВСТАВЬ_ТОКЕН")
+TOKEN = os.getenv("TELEGRAM_TOKEN", "ВСТАВЬ_ТОКЕН")
 CHAT_ID = os.getenv("CHAT_ID", "ВСТАВЬ_CHAT_ID")
 
 SYMBOL = "XAUUSDT"
 CATEGORY = "linear"
 
-TIMEFRAME = "15"
-HTF = "60"
-
-CHECK_SECONDS = 60
-ATR_PERIOD = 14
-
-RISK_ATR = 1.5
-MIN_RR = 1.0
-
+SCAN_SECONDS = 60
 STATE_FILE = Path("gold_state.json")
 
-BYBIT_URL = "https://api.bybit.com/v5/market/kline"
-TICKER_URL = "https://api.bybit.com/v5/market/tickers"
-
-TG_URL = (
-    f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
-)
+BASE = "https://api.bybit.com/v5/market"
 
 session = requests.Session()
-
 session.headers.update({
-    "User-Agent": "GOLD-AI-PRO-15"
+    "User-Agent": "GOLD-AI-PRO-16"
 })
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s"
-)
+logging.basicConfig(level=logging.INFO)
 
-# ================= STATE =================
+# ======================================
+# TELEGRAM
+# ======================================
 
-def load_state():
-    try:
-        if STATE_FILE.exists():
-            return json.loads(
-                STATE_FILE.read_text()
-            )
-    except Exception:
-        pass
-
-    return {
-        "last_candle": 0,
-        "last_update": 0,
-        "offset": 0
-    }
-
-
-state = load_state()
-
-
-def save_state():
-    STATE_FILE.write_text(
-        json.dumps(state, indent=2)
-    )
-
-
-# ================= TELEGRAM =================
-
-def tg_send(text, keyboard=None):
-
-    payload = {
-        "chat_id": CHAT_ID,
-        "text": text
-    }
-
-    if keyboard:
-        payload["reply_markup"] = json.dumps(
-            keyboard
-        )
+def send(text):
 
     response = session.post(
-        TG_URL + "/sendMessage",
-        data=payload,
-        timeout=20
-    )
-
-    response.raise_for_status()
-
-    result = response.json()
-
-    if not result.get("ok"):
-        raise RuntimeError(
-            f"Telegram error: {result}"
-        )
-
-
-def get_updates():
-
-    response = session.get(
-        TG_URL + "/getUpdates",
-        params={
-            "offset": state["offset"],
-            "timeout": 5
+        f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+        json={
+            "chat_id": CHAT_ID,
+            "text": text,
+            "reply_markup": {
+                "keyboard": [
+                    [{"text": "📊 СИГНАЛ"}],
+                    [{"text": "📈 СТАТУС"}],
+                    [{"text": "ℹ️ ПОМОЩЬ"}]
+                ],
+                "resize_keyboard": True
+            }
         },
         timeout=15
     )
@@ -131,36 +59,40 @@ def get_updates():
     data = response.json()
 
     if not data.get("ok"):
-        return []
-
-    return data.get("result", [])
+        raise RuntimeError(str(data))
 
 
-def keyboard():
-
-    return {
-        "keyboard": [
-            [{"text": "📊 СИГНАЛ"}],
-            [{"text": "📈 СТАТУС"}],
-            [{"text": "ℹ️ ПОМОЩЬ"}]
-        ],
-        "resize_keyboard": True
-    }
-
-
-# ================= MARKET DATA =================
-
-def get_candles(interval, limit=200):
+def updates(offset):
 
     response = session.get(
-        BYBIT_URL,
+        f"https://api.telegram.org/bot{TOKEN}/getUpdates",
+        params={
+            "offset": offset,
+            "timeout": 5
+        },
+        timeout=15
+    )
+
+    response.raise_for_status()
+
+    return response.json().get("result", [])
+
+
+# ======================================
+# MARKET DATA
+# ======================================
+
+def candles(interval):
+
+    response = session.get(
+        BASE + "/kline",
         params={
             "category": CATEGORY,
             "symbol": SYMBOL,
             "interval": interval,
-            "limit": limit
+            "limit": 200
         },
-        timeout=20
+        timeout=15
     )
 
     response.raise_for_status()
@@ -168,46 +100,43 @@ def get_candles(interval, limit=200):
     data = response.json()
 
     if data.get("retCode") != 0:
-        raise RuntimeError(
-            data.get("retMsg", "Bybit API error")
-        )
+        raise RuntimeError(data.get("retMsg"))
 
-    rows = data["result"]["list"]
-
-    rows.sort(
-        key=lambda row: int(row[0])
+    rows = sorted(
+        data["result"]["list"],
+        key=lambda x: int(x[0])
     )
 
     now = int(time.time() * 1000)
+    duration = int(interval) * 60000
 
-    interval_ms = int(interval) * 60 * 1000
-
-    candles = []
+    result = []
 
     for row in rows:
 
         start = int(row[0])
 
-        # Ignore candle which is still forming
-        if start + interval_ms > now:
+        if start + duration > now:
             continue
 
-        candles.append({
+        result.append({
             "time": start,
             "open": float(row[1]),
             "high": float(row[2]),
             "low": float(row[3]),
-            "close": float(row[4]),
-            "volume": float(row[5])
+            "close": float(row[4])
         })
 
-    return candles
+    if len(result) < 100:
+        raise RuntimeError("Недостаточно свечей")
+
+    return result
 
 
-def get_price():
+def ticker():
 
     response = session.get(
-        TICKER_URL,
+        BASE + "/tickers",
         params={
             "category": CATEGORY,
             "symbol": SYMBOL
@@ -220,21 +149,28 @@ def get_price():
     data = response.json()
 
     if data.get("retCode") != 0:
-        raise RuntimeError(
-            data.get("retMsg")
-        )
+        raise RuntimeError(data.get("retMsg"))
 
-    result = data["result"]["list"]
+    items = data["result"]["list"]
 
-    if not result:
-        raise RuntimeError(
-            "Ticker is empty"
-        )
+    if not items:
+        raise RuntimeError("Нет цены")
 
-    return float(result[0]["lastPrice"])
+    price = float(items[0]["lastPrice"])
+
+    timestamp = int(data["time"])
+
+    age = (int(time.time() * 1000) - timestamp) / 1000
+
+    if age > 60 or age < -5:
+        raise RuntimeError("Устаревшая котировка")
+
+    return price
 
 
-# ================= INDICATORS =================
+# ======================================
+# INDICATORS
+# ======================================
 
 def ema(values, period):
 
@@ -245,8 +181,7 @@ def ema(values, period):
     for value in values[1:]:
 
         result.append(
-            alpha * value
-            + (1 - alpha) * result[-1]
+            alpha * value + (1 - alpha) * result[-1]
         )
 
     return result
@@ -254,509 +189,291 @@ def ema(values, period):
 
 def rsi(values, period=14):
 
-    if len(values) <= period:
-        return [None] * len(values)
-
-    result = [None] * len(values)
-
     gains = []
     losses = []
 
     for i in range(1, len(values)):
 
-        change = values[i] - values[i - 1]
+        diff = values[i] - values[i - 1]
 
-        gains.append(max(change, 0))
-        losses.append(max(-change, 0))
+        gains.append(max(diff, 0))
+        losses.append(max(-diff, 0))
 
-    avg_gain = sum(gains[:period]) / period
-    avg_loss = sum(losses[:period]) / period
+    gain = sum(gains[:period]) / period
+    loss = sum(losses[:period]) / period
 
-    def calc(gain, loss):
+    for i in range(period, len(gains)):
 
-        if loss == 0:
-            return 100.0
+        gain = (gain * (period - 1) + gains[i]) / period
+        loss = (loss * (period - 1) + losses[i]) / period
 
-        rs = gain / loss
+    if loss == 0:
+        return 100
 
-        return 100 - 100 / (1 + rs)
-
-    result[period] = calc(
-        avg_gain,
-        avg_loss
-    )
-
-    for i in range(period + 1, len(values)):
-
-        avg_gain = (
-            avg_gain * (period - 1)
-            + gains[i - 1]
-        ) / period
-
-        avg_loss = (
-            avg_loss * (period - 1)
-            + losses[i - 1]
-        ) / period
-
-        result[i] = calc(
-            avg_gain,
-            avg_loss
-        )
-
-    return result
+    return 100 - 100 / (1 + gain / loss)
 
 
-def atr(candles, period=14):
+def atr(data, period=14):
 
-    ranges = []
+    values = []
 
-    for i, candle in enumerate(candles):
+    for i in range(1, len(data)):
 
-        high = candle["high"]
-        low = candle["low"]
+        c = data[i]
+        previous = data[i - 1]["close"]
 
-        if i == 0:
-            prev_close = candle["close"]
-        else:
-            prev_close = candles[i - 1]["close"]
+        values.append(max(
+            c["high"] - c["low"],
+            abs(c["high"] - previous),
+            abs(c["low"] - previous)
+        ))
 
-        tr = max(
-            high - low,
-            abs(high - prev_close),
-            abs(low - prev_close)
-        )
+    if len(values) < period:
+        raise RuntimeError("ATR недоступен")
 
-        ranges.append(tr)
-
-    if len(ranges) < period:
-        return None
-
-    return sum(ranges[-period:]) / period
+    return sum(values[-period:]) / period
 
 
-# ================= ANALYSIS =================
+# ======================================
+# ANALYSIS
+# ======================================
 
 def analyze():
 
-    m15 = get_candles(TIMEFRAME)
-    h1 = get_candles(HTF)
+    m15 = candles("15")
+    h1 = candles("60")
 
-    if len(m15) < 100 or len(h1) < 100:
+    price = ticker()
 
-        return {
-            "direction": "WAIT",
-            "reason": "Недостаточно свечей"
-        }
+    close15 = [x["close"] for x in m15]
+    close1h = [x["close"] for x in h1]
 
-    closes = [
-        candle["close"]
-        for candle in m15
-    ]
+    e20 = ema(close15, 20)
+    e50 = ema(close15, 50)
 
-    h1_closes = [
-        candle["close"]
-        for candle in h1
-    ]
+    h20 = ema(close1h, 20)
+    h50 = ema(close1h, 50)
 
-    ema20 = ema(closes, 20)
-    ema50 = ema(closes, 50)
+    current_rsi = rsi(close15)
+    volatility = atr(m15)
 
-    h1_ema20 = ema(h1_closes, 20)
-    h1_ema50 = ema(h1_closes, 50)
-
-    rsi_values = rsi(closes, 14)
-
-    volatility = atr(
-        m15,
-        ATR_PERIOD
+    trend_up = (
+        h20[-1] > h50[-1]
+        and e20[-1] > e50[-1]
     )
 
-    if volatility is None:
-        return {
-            "direction": "WAIT",
-            "reason": "ATR недоступен"
-        }
-
-    candle = m15[-1]
-
-    close = candle["close"]
-
-    rsi_now = rsi_values[-1]
-
-    if rsi_now is None:
-        return {
-            "direction": "WAIT",
-            "reason": "RSI недоступен"
-        }
-
-    # H1 trend filter
-    h1_buy = (
-        h1_ema20[-1] > h1_ema50[-1]
-        and h1_closes[-1] > h1_ema20[-1]
+    trend_down = (
+        h20[-1] < h50[-1]
+        and e20[-1] < e50[-1]
     )
 
-    h1_sell = (
-        h1_ema20[-1] < h1_ema50[-1]
-        and h1_closes[-1] < h1_ema20[-1]
-    )
-
-    # M15 trend
-    m15_buy = (
-        ema20[-1] > ema50[-1]
-        and close > ema20[-1]
-    )
-
-    m15_sell = (
-        ema20[-1] < ema50[-1]
-        and close < ema20[-1]
-    )
-
-    # Breakout of previous 3 closed candles
-    prev_high = max(
+    previous_high = max(
         x["high"] for x in m15[-4:-1]
     )
 
-    prev_low = min(
+    previous_low = min(
         x["low"] for x in m15[-4:-1]
     )
 
-    breakout_buy = close > prev_high
-
-    breakout_sell = close < prev_low
-
-    # RSI protection
-    rsi_buy = 52 <= rsi_now <= 68
-
-    rsi_sell = 32 <= rsi_now <= 48
-
     direction = "WAIT"
+    reason = "Нет подтверждения"
 
-    reason = "Нет подтверждённого входа"
-
-    # BUY
     if (
-        h1_buy
-        and m15_buy
-        and rsi_buy
-        and breakout_buy
+        trend_up
+        and current_rsi >= 52
+        and current_rsi <= 68
+        and close15[-1] > previous_high
     ):
 
         direction = "BUY"
+        reason = "Подтверждён восходящий тренд"
 
-        reason = (
-            "Тренд H1/M15 вверх, "
-            "RSI подтверждает импульс"
-        )
-
-    # SELL
     elif (
-        h1_sell
-        and m15_sell
-        and rsi_sell
-        and breakout_sell
+        trend_down
+        and current_rsi >= 32
+        and current_rsi <= 48
+        and close15[-1] < previous_low
     ):
 
         direction = "SELL"
+        reason = "Подтверждён нисходящий тренд"
 
-        reason = (
-            "Тренд H1/M15 вниз, "
-            "RSI подтверждает импульс"
-        )
+    # Use last closed candle close as entry reference.
+    # Live ticker is displayed separately.
+    entry = close15[-1]
 
-    # Risk calculation
-    entry = close
-
-    risk = volatility * RISK_ATR
+    risk = volatility * 1.5
 
     if direction == "BUY":
 
-        stop = entry - risk
-
-        tp1 = entry + risk * 1
+        sl = entry - risk
+        tp1 = entry + risk
         tp2 = entry + risk * 2
         tp3 = entry + risk * 3
 
     elif direction == "SELL":
 
-        stop = entry + risk
-
-        tp1 = entry - risk * 1
+        sl = entry + risk
+        tp1 = entry - risk
         tp2 = entry - risk * 2
         tp3 = entry - risk * 3
 
     else:
 
-        stop = None
-        tp1 = None
-        tp2 = None
-        tp3 = None
+        sl = tp1 = tp2 = tp3 = None
 
     return {
         "direction": direction,
         "reason": reason,
+        "price": price,
         "entry": entry,
-        "stop": stop,
+        "sl": sl,
         "tp1": tp1,
         "tp2": tp2,
         "tp3": tp3,
-        "rsi": rsi_now,
-        "atr": volatility,
-        "candle_time": candle["time"],
-        "price": get_price()
+        "rsi": current_rsi,
+        "time": m15[-1]["time"]
     }
 
 
-# ================= SIGNAL MESSAGE =================
+# ======================================
+# MESSAGE
+# ======================================
 
-def make_message(result):
-
-    direction = result["direction"]
+def format_signal(x):
 
     now = datetime.now(
         timezone.utc
-    ).strftime("%H:%M:%S UTC")
+    ).strftime("%H:%M UTC")
 
-    if direction == "WAIT":
+    header = (
+        "🥇 GOLD AI PRO 16.0\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+    )
+
+    if x["direction"] == "WAIT":
 
         return (
-            "🥇 GOLD AI PRO 15.0\n"
-            "━━━━━━━━━━━━━━━━\n"
+            header +
             "🟡 WAIT — ОЖИДАНИЕ\n"
-            "━━━━━━━━━━━━━━━━\n"
-            f"Причина: {result['reason']}\n"
+            f"Причина: {x['reason']}\n"
+            f"Цена Bybit: {x['price']:.2f}\n"
+            f"RSI: {x['rsi']:.1f}\n"
             f"Время: {now}\n"
-            "Нет подтверждённого входа.\n"
-            "Не открывать сделку."
+            "Нет подтверждённого входа."
         )
-
-    emoji = (
-        "🟢" if direction == "BUY"
-        else "🔴"
-    )
 
     return (
-        "🥇 GOLD AI PRO 15.0 ELITE\n"
+        header +
+        f"{'🟢' if x['direction']=='BUY' else '🔴'} "
+        f"{x['direction']}\n"
         "━━━━━━━━━━━━━━━━━━\n"
-        f"{emoji} {direction}\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        f"Инструмент: {SYMBOL}\n"
-        "Таймфрейм: M15 + H1\n"
-        f"Цена Bybit: {result['price']:.2f}\n"
-        f"Entry: {result['entry']:.2f}\n"
-        f"SL: {result['stop']:.2f}\n"
-        f"TP1: {result['tp1']:.2f}\n"
-        f"TP2: {result['tp2']:.2f}\n"
-        f"TP3: {result['tp3']:.2f}\n"
-        f"RSI: {result['rsi']:.1f}\n"
-        f"ATR: {result['atr']:.2f}\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        f"Причина: {result['reason']}\n"
+        f"Источник: Bybit {SYMBOL}\n"
+        f"Цена Bybit: {x['price']:.2f}\n"
+        f"Entry: {x['entry']:.2f}\n"
+        f"SL: {x['sl']:.2f}\n"
+        f"TP1: {x['tp1']:.2f}\n"
+        f"TP2: {x['tp2']:.2f}\n"
+        f"TP3: {x['tp3']:.2f}\n"
+        f"RSI: {x['rsi']:.1f}\n"
+        f"Причина: {x['reason']}\n"
         f"Время: {now}\n"
-        "⚠️ Сигнал не гарантирует прибыль."
+        "⚠️ Цена может отличаться от MT5."
     )
 
 
-# ================= TELEGRAM COMMANDS =================
-
-def handle_updates():
-
-    updates = get_updates()
-
-    for update in updates:
-
-        state["offset"] = (
-            update["update_id"] + 1
-        )
-
-        message = update.get("message")
-
-        if not message:
-            continue
-
-        chat = str(
-            message["chat"]["id"]
-        )
-
-        if chat != str(CHAT_ID):
-            continue
-
-        text = message.get(
-            "text", ""
-        ).strip().upper()
-
-        if text == "/START":
-
-            tg_send(
-                "🥇 GOLD AI PRO 15.0 ELITE\n"
-                "Бот запущен.\n"
-                "Анализ Bybit XAUUSDT.\n"
-                "M15 + H1\n"
-                "BUY / SELL / WAIT\n\n"
-                "Нажми СИГНАЛ для анализа.",
-                keyboard()
-            )
-
-        elif text in [
-            "📊 СИГНАЛ",
-            "/SIGNAL"
-        ]:
-
-            try:
-
-                result = analyze()
-
-                tg_send(
-                    make_message(result),
-                    keyboard()
-                )
-
-            except Exception as error:
-
-                tg_send(
-                    "⚠️ WAIT\n"
-                    "Ошибка получения данных.\n"
-                    f"{str(error)[:300]}\n"
-                    "Новый вход не подтверждён.",
-                    keyboard()
-                )
-
-        elif text in [
-            "📈 СТАТУС",
-            "/STATUS"
-        ]:
-
-            tg_send(
-                "🥇 GOLD AI PRO 15.0\n"
-                "Статус: работает\n"
-                f"Инструмент: {SYMBOL}\n"
-                "Источник: Bybit Futures\n"
-                "Таймфрейм: M15 + H1\n"
-                f"Проверка: {CHECK_SECONDS} сек\n"
-                "Автосигналы: включены",
-                keyboard()
-            )
-
-        elif text in [
-            "ℹ️ ПОМОЩЬ",
-            "/HELP"
-        ]:
-
-            tg_send(
-                "Команды:\n"
-                "/start — запуск\n"
-                "/signal — анализ\n"
-                "/status — статус\n\n"
-                "BUY — покупка\n"
-                "SELL — продажа\n"
-                "WAIT — нет входа\n\n"
-                "Бот не открывает сделки.",
-                keyboard()
-            )
-
-        save_state()
-
-
-# ================= AUTO MONITOR =================
-
-def auto_check():
-
-    candles = get_candles(
-        TIMEFRAME
-    )
-
-    if len(candles) < 100:
-        return
-
-    latest = candles[-1]
-
-    if latest["time"] == state["last_candle"]:
-        return
-
-    result = analyze()
-
-    # Save candle after successful analysis
-    state["last_candle"] = latest["time"]
-
-    save_state()
-
-    if result["direction"] in [
-        "BUY",
-        "SELL"
-    ]:
-
-        tg_send(
-            make_message(result),
-            keyboard()
-        )
-
-        logging.info(
-            "SIGNAL: %s",
-            result["direction"]
-        )
-
-    else:
-
-        logging.info(
-            "WAIT: %s",
-            result["reason"]
-        )
-
-
-# ================= MAIN =================
+# ======================================
+# MAIN
+# ======================================
 
 def main():
 
-    if (
-        "ВСТАВЬ" in TELEGRAM_TOKEN
-        or "ВСТАВЬ" in CHAT_ID
-    ):
+    if "ВСТАВЬ" in TOKEN or "ВСТАВЬ" in CHAT_ID:
+        raise SystemExit("Заполни токен и CHAT_ID")
 
-        raise SystemExit(
-            "Заполни TELEGRAM_TOKEN и CHAT_ID"
-        )
+    offset = 0
+    last_candle = 0
+    last_scan = 0
 
-    logging.info(
-        "GOLD AI PRO 15.0 STARTED"
-    )
-
-    tg_send(
-        "🥇 GOLD AI PRO 15.0 ELITE\n"
+    send(
+        "🥇 GOLD AI PRO 16.0\n"
         "Бот запущен.\n"
-        "Мониторинг Bybit XAUUSDT.\n"
-        "M15 + H1\n"
-        "BUY / SELL / WAIT",
-        keyboard()
+        "Источник: Bybit XAUUSDT\n"
+        "Анализ: M15 + H1\n"
+        "BUY / SELL / WAIT"
     )
 
     while True:
 
         try:
 
-            handle_updates()
+            for update in updates(offset):
 
-            now = time.time()
+                offset = update["update_id"] + 1
 
-            if (
-                now - state["last_update"]
-                >= CHECK_SECONDS
-            ):
+                msg = update.get("message", {})
 
-                auto_check()
+                if str(msg.get("chat", {}).get("id")) != str(CHAT_ID):
+                    continue
 
-                state["last_update"] = now
+                command = msg.get("text", "").strip().upper()
 
-                save_state()
+                if command in ["/START", "📊 СИГНАЛ", "/SIGNAL"]:
+
+                    send("⏳ Анализ рынка...")
+
+                    try:
+                        result = analyze()
+                        send(format_signal(result))
+                    except Exception as error:
+                        send(
+                            "🟡 WAIT\n"
+                            "Нет надёжных данных.\n"
+                            f"{str(error)[:250]}"
+                        )
+
+                elif command in ["/STATUS", "📈 СТАТУС"]:
+
+                    send(
+                        "🥇 GOLD AI PRO 16.0\n"
+                        "Статус: работает\n"
+                        f"Источник: Bybit {SYMBOL}\n"
+                        "Таймфреймы: M15 + H1"
+                    )
+
+                elif command in ["/HELP", "ℹ️ ПОМОЩЬ"]:
+
+                    send(
+                        "/start — запуск\n"
+                        "/signal — анализ\n"
+                        "/status — статус"
+                    )
+
+            if time.time() - last_scan >= SCAN_SECONDS:
+
+                try:
+
+                    result = analyze()
+
+                    if result["time"] != last_candle:
+
+                        last_candle = result["time"]
+
+                        if result["direction"] in ["BUY", "SELL"]:
+                            send(format_signal(result))
+
+                except Exception as error:
+
+                    logging.error(str(error))
+
+                last_scan = time.time()
 
         except Exception as error:
 
-            logging.error(
-                "ERROR: %s",
-                error
-            )
+            logging.error(str(error))
 
-        time.sleep(5)
+        time.sleep(3)
 
 
 if __name__ == "__main__":
-
     main()
