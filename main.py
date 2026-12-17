@@ -1,7 +1,6 @@
 
 import os
 import time
-import json
 import logging
 import threading
 import requests
@@ -9,7 +8,7 @@ import pandas as pd
 import xml.etree.ElementTree as ET
 
 from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from telegram import Update, ReplyKeyboardMarkup
 from telegram.ext import (
@@ -20,200 +19,118 @@ from telegram.ext import (
     filters,
 )
 
-# =====================================================
-# GOLD AI PRO 15.0 FREE
-# BYBIT XAUUSDT TRADFI PERPETUAL
-# =====================================================
+# =========================================================
+# GOLD AI PRO 15.0 ELITE
+# FREE BYBIT MARKET DATA + TELEGRAM
+# =========================================================
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 
-SYMBOL = "XAUUSDT"
-CATEGORY = "linear"
+BYBIT_URL = "https://api.bybit.com"
 
-API_HOSTS = [
-    "https://api.bybit.com",
-    "https://api.bytick.com",
-]
+SYMBOL = os.getenv("SYMBOL", "XAUUSDT").strip().upper()
+CATEGORY = os.getenv("CATEGORY", "linear").strip()
 
 SCAN_SECONDS = 300
-MIN_SIGNAL_STRENGTH = 80
-
-STATE_FILE = "/tmp/gold_ai_state.json"
+MIN_SIGNAL_SCORE = 5
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s"
 )
 
-log = logging.getLogger("GOLD_AI_15")
+logger = logging.getLogger("GOLD_AI_PRO")
 
 session = requests.Session()
+
 session.headers.update({
-    "User-Agent": "GOLD-AI-PRO-15/1.0"
+    "User-Agent": "GOLD-AI-PRO/15.0"
 })
 
+last_signal = None
+last_signal_time = 0
 
-# =====================================================
-# HEALTH SERVER
-# =====================================================
+
+# =========================================================
+# RENDER WEB SERVER
+# =========================================================
 
 class HealthHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
         self.end_headers()
-        self.wfile.write(b"GOLD AI PRO 15.0 OK")
+        self.wfile.write(b"GOLD AI PRO 15.0 ONLINE")
 
     def log_message(self, *args):
         pass
 
 
-def start_health_server():
-    port = int(os.environ.get("PORT", "10000"))
+def start_web_server():
 
-    server = ThreadingHTTPServer(
+    port = int(os.getenv("PORT", "10000"))
+
+    server = HTTPServer(
         ("0.0.0.0", port),
         HealthHandler
     )
 
-    threading.Thread(
-        target=server.serve_forever,
-        daemon=True
-    ).start()
+    server.serve_forever()
 
 
-# =====================================================
-# STATE
-# =====================================================
-
-def load_state():
-    try:
-        with open(STATE_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-
-        if not isinstance(data, dict):
-            return {}
-
-        return data
-
-    except Exception:
-        return {}
+threading.Thread(
+    target=start_web_server,
+    daemon=True
+).start()
 
 
-def save_state(data):
-    try:
-        with open(STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f)
-    except Exception:
-        log.exception("State save error")
+# =========================================================
+# HTTP REQUEST
+# =========================================================
 
+def api_get(path, params):
 
-# =====================================================
-# BYBIT API WITH FALLBACK
-# =====================================================
+    url = BYBIT_URL + path
 
-def bybit_get(path, params=None):
-
-    errors = []
-
-    for host in API_HOSTS:
-
-        url = host + path
-
-        try:
-            response = session.get(
-                url,
-                params=params,
-                timeout=15
-            )
-
-            response.raise_for_status()
-
-            data = response.json()
-
-            if data.get("retCode") != 0:
-                raise RuntimeError(
-                    str(data.get("retMsg", "Bybit API error"))
-                )
-
-            return data
-
-        except Exception as e:
-            errors.append(
-                host + ": " + str(e)
-            )
-
-            log.warning(
-                "Bybit host failed: %s | %s",
-                host,
-                e
-            )
-
-    raise RuntimeError(
-        "Оба адреса Bybit недоступны: "
-        + " | ".join(errors)
+    response = session.get(
+        url,
+        params=params,
+        timeout=15
     )
 
+    response.raise_for_status()
 
-# =====================================================
-# LIVE PRICE
-# =====================================================
+    data = response.json()
 
-def get_price():
+    if data.get("retCode") != 0:
+        raise Exception(
+            "BYBIT ERROR: " + str(data.get("retMsg"))
+        )
 
-    data = bybit_get(
-        "/v5/market/tickers",
-        {
-            "category": CATEGORY,
-            "symbol": SYMBOL
-        }
-    )
-
-    server_time = int(data.get("time", 0))
-
-    if server_time <= 0:
-        raise RuntimeError("Нет времени сервера Bybit")
-
-    now_ms = int(time.time() * 1000)
-
-    if abs(now_ms - server_time) > 120000:
-        raise RuntimeError("Время котировки устарело")
-
-    items = data.get("result", {}).get("list", [])
-
-    if not items:
-        raise RuntimeError("Bybit не вернул цену")
-
-    price = float(items[0].get("lastPrice", 0))
-
-    if price <= 0:
-        raise RuntimeError("Некорректная цена")
-
-    return price
+    return data["result"]
 
 
-# =====================================================
-# CANDLES
-# =====================================================
+# =========================================================
+# GET CANDLES
+# =========================================================
 
-def get_candles(interval, limit=300):
+def get_candles(interval="5", limit=200):
 
-    data = bybit_get(
+    result = api_get(
         "/v5/market/kline",
         {
             "category": CATEGORY,
             "symbol": SYMBOL,
-            "interval": str(interval),
+            "interval": interval,
             "limit": limit
         }
     )
 
-    rows = data.get("result", {}).get("list", [])
+    rows = result.get("list", [])
 
-    if len(rows) < 210:
-        raise RuntimeError(
-            f"Недостаточно свечей M{interval}: {len(rows)}"
-        )
+    if len(rows) < 50:
+        raise Exception("Мало свечей")
 
     df = pd.DataFrame(
         rows,
@@ -228,12 +145,13 @@ def get_candles(interval, limit=300):
         ]
     )
 
-    for col in [
-        "open", "high", "low",
-        "close", "volume"
+    df = df.iloc[::-1].copy()
+
+    for column in [
+        "open", "high", "low", "close", "volume"
     ]:
-        df[col] = pd.to_numeric(
-            df[col],
+        df[column] = pd.to_numeric(
+            df[column],
             errors="coerce"
         )
 
@@ -242,746 +160,757 @@ def get_candles(interval, limit=300):
         errors="coerce"
     )
 
-    df = df.dropna()
-    df = df.sort_values("time")
-    df = df.drop_duplicates("time")
-    df = df.reset_index(drop=True)
+    df.dropna(inplace=True)
 
-    interval_seconds = int(interval) * 60
-    now = time.time()
-
-    # Убираем незакрытую свечу.
-    if len(df) > 0:
-        last_open = float(df.iloc[-1]["time"]) / 1000
-
-        if last_open + interval_seconds > now:
-            df = df.iloc[:-1].copy()
-
-    if len(df) < 200:
-        raise RuntimeError(
-            "Недостаточно закрытых свечей"
-        )
-
-    last_open = float(df.iloc[-1]["time"]) / 1000
-    candle_close_time = last_open + interval_seconds
-
-    age = now - candle_close_time
-
-    if age < -60:
-        raise RuntimeError("Время свечи некорректно")
-
-    if age > interval_seconds * 2 + 90:
-        raise RuntimeError(
-            f"Устаревшие свечи: {int(age)} секунд"
-        )
-
-    return df
+    return df.reset_index(drop=True)
 
 
-# =====================================================
+# =========================================================
+# REAL-TIME PRICE
+# =========================================================
+
+def get_price():
+
+    result = api_get(
+        "/v5/market/tickers",
+        {
+            "category": CATEGORY,
+            "symbol": SYMBOL
+        }
+    )
+
+    tickers = result.get("list", [])
+
+    if not tickers:
+        raise Exception("Нет цены")
+
+    price = float(tickers[0]["lastPrice"])
+
+    if price <= 0:
+        raise Exception("Неверная цена")
+
+    return price
+
+
+# =========================================================
 # INDICATORS
-# =====================================================
+# =========================================================
 
-def add_indicators(df):
+def calculate_indicators(df):
 
     df = df.copy()
 
-    close = df["close"]
-    high = df["high"]
-    low = df["low"]
-
-    df["ema20"] = close.ewm(
+    df["EMA20"] = df["close"].ewm(
         span=20,
         adjust=False
     ).mean()
 
-    df["ema50"] = close.ewm(
+    df["EMA50"] = df["close"].ewm(
         span=50,
         adjust=False
     ).mean()
 
-    df["ema200"] = close.ewm(
+    df["EMA200"] = df["close"].ewm(
         span=200,
         adjust=False
     ).mean()
 
-    delta = close.diff()
+    delta = df["close"].diff()
 
     gain = delta.clip(lower=0)
+
     loss = -delta.clip(upper=0)
 
     avg_gain = gain.ewm(
-        alpha=1 / 14,
+        alpha=1/14,
         adjust=False
     ).mean()
 
     avg_loss = loss.ewm(
-        alpha=1 / 14,
+        alpha=1/14,
         adjust=False
     ).mean()
 
-    rs = avg_gain / avg_loss.replace(0, 0.000001)
+    rs = avg_gain / avg_loss.replace(0, 1e-10)
 
-    df["rsi"] = 100 - (100 / (1 + rs))
+    df["RSI"] = 100 - (100 / (1 + rs))
 
-    previous_close = close.shift(1)
+    high_low = df["high"] - df["low"]
+
+    high_close = (
+        df["high"] - df["close"].shift()
+    ).abs()
+
+    low_close = (
+        df["low"] - df["close"].shift()
+    ).abs()
 
     tr = pd.concat(
         [
-            high - low,
-            (high - previous_close).abs(),
-            (low - previous_close).abs()
+            high_low,
+            high_close,
+            low_close
         ],
         axis=1
     ).max(axis=1)
 
-    df["atr"] = tr.ewm(
-        alpha=1 / 14,
+    df["ATR"] = tr.ewm(
+        alpha=1/14,
         adjust=False
     ).mean()
 
-    ema12 = close.ewm(
+    ema12 = df["close"].ewm(
         span=12,
         adjust=False
     ).mean()
 
-    ema26 = close.ewm(
+    ema26 = df["close"].ewm(
         span=26,
         adjust=False
     ).mean()
 
-    df["macd"] = ema12 - ema26
+    df["MACD"] = ema12 - ema26
 
-    df["macd_signal"] = df["macd"].ewm(
+    df["MACD_SIGNAL"] = df["MACD"].ewm(
         span=9,
         adjust=False
     ).mean()
 
-    return df.dropna().reset_index(drop=True)
+    return df
 
 
-# =====================================================
-# TIMEFRAME ANALYSIS
-# =====================================================
-
-def analyze_timeframe(name, interval):
-
-    raw = get_candles(interval)
-    df = add_indicators(raw)
-
-    last = df.iloc[-1]
-
-    score = 0
-    reasons = []
-
-    if last["ema20"] > last["ema50"]:
-        score += 1
-        reasons.append("EMA20 выше EMA50")
-    else:
-        score -= 1
-        reasons.append("EMA20 ниже EMA50")
-
-    if last["close"] > last["ema200"]:
-        score += 1
-        reasons.append("Цена выше EMA200")
-    else:
-        score -= 1
-        reasons.append("Цена ниже EMA200")
-
-    if last["macd"] > last["macd_signal"]:
-        score += 1
-        reasons.append("MACD вверх")
-    else:
-        score -= 1
-        reasons.append("MACD вниз")
-
-    if last["rsi"] > 55:
-        score += 1
-        reasons.append("RSI покупателей")
-
-    elif last["rsi"] < 45:
-        score -= 1
-        reasons.append("RSI продавцов")
-
-    return {
-        "name": name,
-        "score": score,
-        "close": float(last["close"]),
-        "rsi": float(last["rsi"]),
-        "atr": float(last["atr"]),
-        "open": float(last["open"]),
-        "high": float(last["high"]),
-        "low": float(last["low"]),
-        "reasons": reasons
-    }
-
-
-# =====================================================
-# COMPLETE MARKET ANALYSIS
-# =====================================================
+# =========================================================
+# MARKET ANALYSIS
+# =========================================================
 
 def analyze_market():
 
-    # Сначала проверяем актуальную цену.
     price = get_price()
 
-    intervals = {
-        "M5": 5,
-        "M15": 15,
-        "H1": 60,
-        "H4": 240
-    }
-
-    results = {}
-
-    for name, interval in intervals.items():
-        results[name] = analyze_timeframe(
-            name,
-            interval
-        )
-
-    scores = [
-        item["score"]
-        for item in results.values()
-    ]
-
-    total = sum(scores)
-
-    bullish = sum(
-        1 for x in scores if x > 0
+    m5 = calculate_indicators(
+        get_candles("5")
     )
 
-    bearish = sum(
-        1 for x in scores if x < 0
+    m15 = calculate_indicators(
+        get_candles("15")
     )
 
-    signal = "WAIT"
-    strength = 0
-    reason = "Нет достаточного подтверждения"
+    h1 = calculate_indicators(
+        get_candles("60")
+    )
 
-    if total >= 9 and bullish >= 3:
-        signal = "BUY"
-        strength = min(
-            95,
-            65 + total * 3
-        )
-        reason = "Большинство таймфреймов подтверждает рост"
+    h4 = calculate_indicators(
+        get_candles("240")
+    )
 
-    elif total <= -9 and bearish >= 3:
-        signal = "SELL"
-        strength = min(
-            95,
-            65 + abs(total) * 3
-        )
-        reason = "Большинство таймфреймов подтверждает снижение"
+    a = m5.iloc[-2]
+    b = m15.iloc[-2]
+    c = h1.iloc[-2]
+    d = h4.iloc[-2]
 
-    # Если цена слишком далеко от M15 закрытия,
-    # не используем устаревшую точку входа.
-    m15 = results["M15"]
+    score = 0
 
-    distance = abs(price - m15["close"])
+    # TREND M15
+    if b["EMA20"] > b["EMA50"]:
+        score += 1
 
-    if distance > m15["atr"] * 2:
-        signal = "WAIT"
-        strength = 0
-        reason = "Цена далеко ушла от последней свечи M15"
+    if b["EMA20"] < b["EMA50"]:
+        score -= 1
 
-    # Уровни сделки.
-    atr = m15["atr"]
+    # TREND H1
+    if c["EMA20"] > c["EMA50"]:
+        score += 2
 
-    if signal == "BUY":
+    if c["EMA20"] < c["EMA50"]:
+        score -= 2
 
-        entry = price
-        sl = price - atr * 1.5
-        tp1 = price + atr
-        tp2 = price + atr * 2
-        tp3 = price + atr * 3
+    # TREND H4
+    if d["EMA20"] > d["EMA50"]:
+        score += 2
 
-    elif signal == "SELL":
+    if d["EMA20"] < d["EMA50"]:
+        score -= 2
 
-        entry = price
-        sl = price + atr * 1.5
-        tp1 = price - atr
-        tp2 = price - atr * 2
-        tp3 = price - atr * 3
+    # RSI M15
+    if 50 < b["RSI"] < 70:
+        score += 1
+
+    if 30 < b["RSI"] < 50:
+        score -= 1
+
+    # MACD M15
+    if b["MACD"] > b["MACD_SIGNAL"]:
+        score += 1
+
+    if b["MACD"] < b["MACD_SIGNAL"]:
+        score -= 1
+
+    # M5 CONFIRMATION
+    if a["close"] > a["EMA20"]:
+        score += 1
+
+    if a["close"] < a["EMA20"]:
+        score -= 1
+
+    atr = float(b["ATR"])
+
+    if atr <= 0:
+        raise Exception("ATR ошибка")
+
+    if score >= MIN_SIGNAL_SCORE:
+
+        direction = "BUY"
+
+    elif score <= -MIN_SIGNAL_SCORE:
+
+        direction = "SELL"
 
     else:
-        entry = sl = tp1 = tp2 = tp3 = None
 
-    # Импульс по закрытой свече M5.
-    m5_raw = get_candles(5)
-    m5_df = add_indicators(m5_raw)
+        direction = "WAIT"
 
-    last5 = m5_df.iloc[-1]
+    if direction == "BUY":
 
-    candle_body = abs(
-        float(last5["close"]) - float(last5["open"])
-    )
+        entry = price
 
-    impulse = "НЕТ"
-    impulse_strength = 0
+        sl = entry - atr * 1.5
 
-    if float(last5["atr"]) > 0:
+        tp1 = entry + atr * 1.0
 
-        ratio = candle_body / float(last5["atr"])
+        tp2 = entry + atr * 2.0
 
-        if ratio >= 1.2:
+        tp3 = entry + atr * 3.0
 
-            if last5["close"] > last5["open"]:
-                impulse = "ВВЕРХ"
-            else:
-                impulse = "ВНИЗ"
+    elif direction == "SELL":
 
-            impulse_strength = min(
-                100,
-                int(ratio * 60)
-            )
+        entry = price
 
-    # Предупреждение о возможном развороте.
-    h1 = results["H1"]
+        sl = entry + atr * 1.5
 
-    reversal = "Нет подтверждения разворота"
+        tp1 = entry - atr * 1.0
 
-    if h1["score"] > 0 and m15["score"] < 0:
-        reversal = "Краткосрочное давление вниз"
+        tp2 = entry - atr * 2.0
 
-    elif h1["score"] < 0 and m15["score"] > 0:
-        reversal = "Краткосрочное давление вверх"
+        tp3 = entry - atr * 3.0
+
+    else:
+
+        entry = price
+
+        sl = 0
+
+        tp1 = 0
+
+        tp2 = 0
+
+        tp3 = 0
 
     return {
         "price": price,
-        "signal": signal,
-        "strength": strength,
-        "reason": reason,
+        "direction": direction,
+        "score": score,
+        "atr": atr,
+        "rsi": float(b["RSI"]),
         "entry": entry,
         "sl": sl,
         "tp1": tp1,
         "tp2": tp2,
         "tp3": tp3,
-        "results": results,
-        "total": total,
-        "impulse": impulse,
-        "impulse_strength": impulse_strength,
-        "reversal": reversal
+        "trend_h1": (
+            "UP" if c["EMA20"] > c["EMA50"]
+            else "DOWN"
+        ),
+        "trend_h4": (
+            "UP" if d["EMA20"] > d["EMA50"]
+            else "DOWN"
+        )
     }
 
 
-# =====================================================
-# NEWS
-# =====================================================
+# =========================================================
+# SIGNAL CARD
+# =========================================================
 
-def get_news():
+def signal_text():
+
+    data = analyze_market()
+
+    direction = data["direction"]
+
+    if direction == "BUY":
+
+        emoji = "🟢"
+
+    elif direction == "SELL":
+
+        emoji = "🔴"
+
+    else:
+
+        emoji = "🟡"
+
+    now = datetime.now(
+        timezone.utc
+    ).strftime("%H:%M:%S UTC")
+
+    text = (
+        "🥇 GOLD AI PRO 15.0 ELITE\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "📊 BYBIT MARKET ANALYSIS\n"
+        "Symbol: " + SYMBOL + "\n"
+        "Category: " + CATEGORY + "\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        + emoji + " SIGNAL: " + direction + "\n"
+        "💰 PRICE: " + str(round(data["price"], 3)) + "\n"
+        "📈 SCORE: " + str(data["score"]) + "\n"
+        "📉 RSI M15: " + str(round(data["rsi"], 2)) + "\n"
+        "🕐 H1 TREND: " + data["trend_h1"] + "\n"
+        "🕓 H4 TREND: " + data["trend_h4"] + "\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+    )
+
+    if direction != "WAIT":
+
+        text += (
+            "🎯 ENTRY: " + str(round(data["entry"], 3)) + "\n"
+            "🛑 SL: " + str(round(data["sl"], 3)) + "\n"
+            "🥇 TP1: " + str(round(data["tp1"], 3)) + "\n"
+            "🥈 TP2: " + str(round(data["tp2"], 3)) + "\n"
+            "🥉 TP3: " + str(round(data["tp3"], 3)) + "\n"
+        )
+
+    else:
+
+        text += (
+            "⏳ Нет сильного подтверждения.\n"
+            "Не входить без сигнала.\n"
+        )
+
+    text += (
+        "━━━━━━━━━━━━━━━━━━\n"
+        "⏰ " + now + "\n"
+        "⚠️ Цена Bybit " + SYMBOL + "\n"
+        "Это не подтверждённая цена CFD XAUUSD.s.\n"
+        "Сигнал не гарантирует прибыль."
+    )
+
+    return text
+
+
+# =========================================================
+# IMPULSE
+# =========================================================
+
+def impulse_text():
+
+    df = get_candles("5")
+
+    last = df.iloc[-2]
+
+    atr = float(
+        calculate_indicators(df).iloc[-2]["ATR"]
+    )
+
+    candle_range = float(
+        last["high"] - last["low"]
+    )
+
+    price = get_price()
+
+    if candle_range > atr * 1.8:
+
+        if last["close"] > last["open"]:
+
+            direction = "🟢 СИЛЬНЫЙ ИМПУЛЬС ВВЕРХ"
+
+        else:
+
+            direction = "🔴 СИЛЬНЫЙ ИМПУЛЬС ВНИЗ"
+
+        strength = round(
+            candle_range / atr * 100
+        )
+
+    else:
+
+        direction = "🟡 НЕТ СИЛЬНОГО ИМПУЛЬСА"
+
+        strength = round(
+            candle_range / atr * 100
+        )
+
+    return (
+        "⚡ GOLD AI PRO IMPULSE\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        + direction + "\n"
+        "💰 PRICE: " + str(round(price, 3)) + "\n"
+        "📊 STRENGTH: " + str(strength) + "% ATR\n"
+        "📈 ATR: " + str(round(atr, 3)) + "\n"
+        "⏰ TIMEFRAME: M5\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "Импульс показывает движение свечи,\n"
+        "а не гарантирует продолжение."
+    )
+
+
+# =========================================================
+# NEWS
+# =========================================================
+
+def news_text():
 
     url = (
-        "https://news.google.com/rss/search"
-        "?q=gold+OR+XAUUSD+OR+Federal+Reserve+OR+US+dollar"
+        "https://news.google.com/rss/search?"
+        "q=gold+XAUUSD+Federal+Reserve"
         "&hl=en-US&gl=US&ceid=US:en"
     )
 
-    response = session.get(
-        url,
-        timeout=15
-    )
+    try:
 
-    response.raise_for_status()
-
-    root = ET.fromstring(response.content)
-
-    items = root.findall(".//item")[:7]
-
-    news = []
-
-    for item in items:
-
-        title = item.findtext(
-            "title",
-            default="Без заголовка"
+        response = session.get(
+            url,
+            timeout=15
         )
 
-        pub = item.findtext(
-            "pubDate",
-            default="Время неизвестно"
+        response.raise_for_status()
+
+        root = ET.fromstring(response.content)
+
+        items = root.findall(".//item")
+
+        text = (
+            "📰 GOLD NEWS\n"
+            "━━━━━━━━━━━━━━━━━━\n"
         )
 
-        news.append(
-            f"📰 {title}\n"
-            f"🕒 {pub}\n"
-            "📊 Влияние нужно оценивать по содержанию новости."
+        count = 0
+
+        for item in items[:5]:
+
+            title = item.findtext(
+                "title",
+                default="News"
+            )
+
+            pubdate = item.findtext(
+                "pubDate",
+                default=""
+            )
+
+            text += (
+                "• " + title + "\n"
+                + pubdate + "\n\n"
+            )
+
+            count += 1
+
+        if count == 0:
+
+            return "Нет доступных новостей."
+
+        text += (
+            "━━━━━━━━━━━━━━━━━━\n"
+            "Новости не являются торговым сигналом.\n"
+            "Влияние на золото нужно проверять."
         )
 
-    if not news:
-        return "Новости пока не получены."
+        return text
 
-    return "\n\n".join(news)
+    except Exception as e:
+
+        logger.error("NEWS ERROR: %s", e)
+
+        return "NEWS временно недоступны."
 
 
-# =====================================================
-# SIGNAL FORMAT
-# =====================================================
+# =========================================================
+# STATUS
+# =========================================================
 
-def format_signal(data):
+def status_text():
 
-    if data["signal"] == "BUY":
-        heading = "🟢 BUY — ПОКУПКА"
+    try:
 
-    elif data["signal"] == "SELL":
-        heading = "🔴 SELL — ПРОДАЖА"
+        price = get_price()
 
-    else:
-        heading = "🟡 WAIT — ОЖИДАНИЕ"
-
-    message = (
-        "🥇 GOLD AI PRO 15.0 FREE\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        f"{heading}\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        f"💰 Bybit {SYMBOL}: {data['price']:.2f}\n"
-        f"📊 Сила: {data['strength']}%\n"
-        f"📌 Причина: {data['reason']}\n\n"
-    )
-
-    if data["entry"] is not None:
-
-        message += (
-            f"🎯 Entry: {data['entry']:.2f}\n"
-            f"🛑 SL: {data['sl']:.2f}\n"
-            f"✅ TP1: {data['tp1']:.2f}\n"
-            f"✅ TP2: {data['tp2']:.2f}\n"
-            f"✅ TP3: {data['tp3']:.2f}\n\n"
+        return (
+            "🟢 GOLD AI PRO ONLINE\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "BYBIT API: OK\n"
+            "SYMBOL: " + SYMBOL + "\n"
+            "CATEGORY: " + CATEGORY + "\n"
+            "PRICE: " + str(price) + "\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "Котировки получены."
         )
 
-    else:
-        message += (
-            "⛔ Нет подтверждённой точки входа.\n\n"
+    except Exception as e:
+
+        return (
+            "🔴 API ERROR\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            + str(e)
         )
 
-    message += (
-        f"⚡ Импульс: {data['impulse']}\n"
-        f"💪 Сила импульса: {data['impulse_strength']}%\n"
-        f"🔄 Разворот: {data['reversal']}\n\n"
-        "📊 ТАЙМФРЕЙМЫ\n"
-    )
 
-    for name, item in data["results"].items():
+# =========================================================
+# TELEGRAM MENU
+# =========================================================
 
-        if item["score"] > 0:
-            direction = "ВВЕРХ"
-
-        elif item["score"] < 0:
-            direction = "ВНИЗ"
-
-        else:
-            direction = "НЕЙТРАЛЬНО"
-
-        message += (
-            f"{name}: {direction} | "
-            f"RSI {item['rsi']:.1f}\n"
-        )
-
-    message += (
-        "\n⚠️ Это технический анализ, "
-        "не гарантия прибыли. Сначала проверяй на демо."
-    )
-
-    return message
-
-
-# =====================================================
-# TELEGRAM KEYBOARD
-# =====================================================
-
-KEYBOARD = ReplyKeyboardMarkup(
+MENU = ReplyKeyboardMarkup(
     [
         ["📊 СИГНАЛ", "⚡ ИМПУЛЬС"],
-        ["📰 НОВОСТИ", "🔄 РАЗВОРОТ"],
-        ["💰 ЦЕНА", "ℹ️ СТАТУС"]
+        ["📰 NEWS", "💰 ЦЕНА"],
+        ["📡 STATUS", "🔄 ОБНОВИТЬ"]
     ],
     resize_keyboard=True
 )
 
 
-# =====================================================
-# TELEGRAM COMMANDS
-# =====================================================
+# =========================================================
+# COMMANDS
+# =========================================================
 
-async def start(update, context):
-
-    state = load_state()
-
-    chats = state.get("chats", [])
-
-    chat_id = update.effective_chat.id
-
-    if chat_id not in chats:
-        chats.append(chat_id)
-
-    state["chats"] = chats
-    save_state(state)
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text(
-        "🥇 GOLD AI PRO 15.0 FREE\n\n"
-        "Источник: Bybit Public API\n"
-        f"Инструмент: {SYMBOL}\n"
-        "Таймфреймы: M5 / M15 / H1 / H4\n\n"
-        "Нажми кнопку СИГНАЛ.\n"
-        "Если нет свежих данных — WAIT.",
-        reply_markup=KEYBOARD
+        "🥇 GOLD AI PRO 15.0 ELITE\n\n"
+        "Бесплатный анализ рынка Bybit.\n"
+        "Выбери кнопку ниже.\n\n"
+        "Важно: это XAUUSDT linear,\n"
+        "а не подтверждённый CFD XAUUSD.s.",
+        reply_markup=MENU
     )
 
 
-async def signal_command(update, context):
-
-    try:
-        data = await __import__("asyncio").to_thread(
-            analyze_market
-        )
-
-        await update.message.reply_text(
-            format_signal(data),
-            reply_markup=KEYBOARD
-        )
-
-    except Exception as e:
-
-        log.exception("Signal error")
-
-        await update.message.reply_text(
-            "🟡 WAIT — НЕТ СВЕЖИХ ДАННЫХ\n\n"
-            f"Причина: {str(e)[:700]}",
-            reply_markup=KEYBOARD
-        )
-
-
-async def price_command(update, context):
-
-    try:
-        price = await __import__("asyncio").to_thread(
-            get_price
-        )
-
-        await update.message.reply_text(
-            f"💰 BYBIT {SYMBOL}\n"
-            f"Цена: {price:.2f}",
-            reply_markup=KEYBOARD
-        )
-
-    except Exception as e:
-
-        await update.message.reply_text(
-            f"Нет свежей цены:\n{str(e)[:700]}",
-            reply_markup=KEYBOARD
-        )
-
-
-async def impulse_command(update, context):
-
-    try:
-        data = await __import__("asyncio").to_thread(
-            analyze_market
-        )
-
-        await update.message.reply_text(
-            f"⚡ ИМПУЛЬС {SYMBOL}\n\n"
-            f"Направление: {data['impulse']}\n"
-            f"Сила: {data['impulse_strength']}%\n"
-            f"Цена: {data['price']:.2f}",
-            reply_markup=KEYBOARD
-        )
-
-    except Exception as e:
-
-        await update.message.reply_text(
-            f"Нет данных: {str(e)[:700]}",
-            reply_markup=KEYBOARD
-        )
-
-
-async def reversal_command(update, context):
-
-    try:
-        data = await __import__("asyncio").to_thread(
-            analyze_market
-        )
-
-        await update.message.reply_text(
-            "🔄 АНАЛИЗ РАЗВОРОТА\n\n"
-            f"{data['reversal']}\n\n"
-            f"Цена: {data['price']:.2f}\n"
-            f"Сигнал: {data['signal']}",
-            reply_markup=KEYBOARD
-        )
-
-    except Exception as e:
-
-        await update.message.reply_text(
-            f"Нет данных: {str(e)[:700]}",
-            reply_markup=KEYBOARD
-        )
-
-
-async def news_command(update, context):
-
-    try:
-        news = await __import__("asyncio").to_thread(
-            get_news
-        )
-
-        await update.message.reply_text(
-            "📰 НОВОСТИ ЗОЛОТА\n\n" + news,
-            reply_markup=KEYBOARD
-        )
-
-    except Exception as e:
-
-        await update.message.reply_text(
-            f"Новости временно недоступны: {str(e)[:500]}",
-            reply_markup=KEYBOARD
-        )
-
-
-async def status_command(update, context):
+async def signal(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text(
-        "🥇 GOLD AI PRO 15.0\n"
-        "Источник: Bybit V5 Public API\n"
-        f"Инструмент: {SYMBOL}\n"
-        "Таймфреймы: M5 / M15 / H1 / H4\n"
-        f"Сканирование: каждые {SCAN_SECONDS} сек.\n"
-        "Автоматические сделки: выключены\n"
-        "Проверка свежести данных: включена",
-        reply_markup=KEYBOARD
+        "⏳ Анализ рынка..."
+    )
+
+    try:
+
+        text = signal_text()
+
+        await update.message.reply_text(
+            text,
+            reply_markup=MENU
+        )
+
+    except Exception as e:
+
+        logger.exception("SIGNAL ERROR")
+
+        await update.message.reply_text(
+            "❌ SIGNAL ERROR\n"
+            + str(e),
+            reply_markup=MENU
+        )
+
+
+async def impulse(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
+    try:
+
+        text = impulse_text()
+
+        await update.message.reply_text(
+            text,
+            reply_markup=MENU
+        )
+
+    except Exception as e:
+
+        await update.message.reply_text(
+            "❌ IMPULSE ERROR\n"
+            + str(e),
+            reply_markup=MENU
+        )
+
+
+async def news(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
+    await update.message.reply_text(
+        news_text(),
+        reply_markup=MENU
     )
 
 
-# =====================================================
-# BUTTON ROUTER
-# =====================================================
-
-async def buttons(update, context):
-
-    value = update.message.text
-
-    actions = {
-        "📊 СИГНАЛ": signal_command,
-        "⚡ ИМПУЛЬС": impulse_command,
-        "📰 НОВОСТИ": news_command,
-        "🔄 РАЗВОРОТ": reversal_command,
-        "💰 ЦЕНА": price_command,
-        "ℹ️ СТАТУС": status_command
-    }
-
-    action = actions.get(value)
-
-    if action:
-        await action(update, context)
-
-
-# =====================================================
-# AUTOMATIC SCAN
-# =====================================================
-
-async def automatic_scan(context):
-
-    state = load_state()
-    chats = state.get("chats", [])
-
-    if not chats:
-        return
+async def price(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
 
-        data = await __import__("asyncio").to_thread(
-            analyze_market
+        p = get_price()
+
+        await update.message.reply_text(
+            "💰 BYBIT PRICE\n"
+            + SYMBOL + "\n"
+            + str(p),
+            reply_markup=MENU
         )
 
-        if data["signal"] == "WAIT":
-            return
+    except Exception as e:
 
-        if data["strength"] < MIN_SIGNAL_STRENGTH:
-            return
-
-        now = time.time()
-
-        previous_signal = state.get("last_signal", "")
-        previous_time = float(
-            state.get("last_signal_time", 0)
+        await update.message.reply_text(
+            "❌ PRICE ERROR\n"
+            + str(e),
+            reply_markup=MENU
         )
 
-        # Не повторять один сигнал чаще 45 минут.
-        if (
-            previous_signal == data["signal"]
-            and now - previous_time < 2700
-        ):
+
+async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
+    await update.message.reply_text(
+        status_text(),
+        reply_markup=MENU
+    )
+
+
+async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
+    text = update.message.text
+
+    if text == "📊 СИГНАЛ":
+
+        await signal(update, context)
+
+    elif text == "⚡ ИМПУЛЬС":
+
+        await impulse(update, context)
+
+    elif text == "📰 NEWS":
+
+        await news(update, context)
+
+    elif text == "💰 ЦЕНА":
+
+        await price(update, context)
+
+    elif text == "📡 STATUS":
+
+        await status(update, context)
+
+    elif text == "🔄 ОБНОВИТЬ":
+
+        await signal(update, context)
+
+
+# =========================================================
+# AUTO SIGNAL
+# =========================================================
+
+async def auto_signal(context: ContextTypes.DEFAULT_TYPE):
+
+    global last_signal
+    global last_signal_time
+
+    try:
+
+        data = analyze_market()
+
+        direction = data["direction"]
+
+        if direction == "WAIT":
+
             return
 
-        state["last_signal"] = data["signal"]
-        state["last_signal_time"] = now
+        if direction == last_signal:
 
-        save_state(state)
+            if time.time() - last_signal_time < 3600:
 
-        message = format_signal(data)
+                return
 
-        for chat_id in chats:
+        last_signal = direction
 
-            try:
-                await context.bot.send_message(
-                    chat_id=chat_id,
-                    text=message
-                )
+        last_signal_time = time.time()
 
-            except Exception:
-                log.exception("Telegram send error")
+        text = signal_text()
+
+        chat_id = os.getenv(
+            "TELEGRAM_CHAT_ID",
+            ""
+        ).strip()
+
+        if chat_id:
+
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=text
+            )
 
     except Exception:
-        log.exception("Automatic scan failed")
+
+        logger.exception("AUTO SIGNAL ERROR")
 
 
-# =====================================================
+# =========================================================
 # MAIN
-# =====================================================
+# =========================================================
 
 def main():
 
     if not BOT_TOKEN:
+
         raise RuntimeError(
-            "Добавь BOT_TOKEN в Render Environment"
+            "BOT_TOKEN не установлен в Render Environment"
         )
 
-    start_health_server()
-
-    app = (
+    application = (
         Application.builder()
         .token(BOT_TOKEN)
         .build()
     )
 
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("signal", signal_command))
-    app.add_handler(CommandHandler("price", price_command))
-    app.add_handler(CommandHandler("impulse", impulse_command))
-    app.add_handler(CommandHandler("reversal", reversal_command))
-    app.add_handler(CommandHandler("news", news_command))
-    app.add_handler(CommandHandler("status", status_command))
+    application.add_handler(
+        CommandHandler("start", start)
+    )
 
-    app.add_handler(
+    application.add_handler(
+        CommandHandler("signal", signal)
+    )
+
+    application.add_handler(
+        CommandHandler("impulse", impulse)
+    )
+
+    application.add_handler(
+        CommandHandler("news", news)
+    )
+
+    application.add_handler(
+        CommandHandler("price", price)
+    )
+
+    application.add_handler(
+        CommandHandler("status", status)
+    )
+
+    application.add_handler(
         MessageHandler(
             filters.TEXT & ~filters.COMMAND,
             buttons
         )
     )
 
-    app.job_queue.run_repeating(
-        automatic_scan,
-        interval=SCAN_SECONDS,
-        first=30
+    if application.job_queue:
+
+        application.job_queue.run_repeating(
+            auto_signal,
+            interval=SCAN_SECONDS,
+            first=60
+        )
+
+    logger.info(
+        "GOLD AI PRO 15.0 STARTING | SYMBOL=%s",
+        SYMBOL
     )
 
-    log.info("GOLD AI PRO 15.0 STARTED")
-
-    app.run_polling(
+    application.run_polling(
         drop_pending_updates=True
     )
 
 
 if __name__ == "__main__":
+
     main()
