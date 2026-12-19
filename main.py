@@ -6,7 +6,7 @@ import json, os, threading, time
 from pathlib import Path
 import numpy as np, pandas as pd, requests
 
-TOKEN "9238067002:AAEN0jfZWXCt-RCqdyBx6t6x1hjyei9wZH0"
+TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")  # token lives in Render Environment, never in code
 API = f"https://api.telegram.org/bot{TOKEN}"
 LOT = 0.10
 SUBS = Path(__file__).with_name("subs.json")
@@ -315,7 +315,7 @@ def health():  # Render Web Service must listen on $PORT, else deploy fails
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
 
 if __name__ == "__main__":
-    if "ВСТАВЬ" in TOKEN: raise SystemExit("Вставь свой токен в TOKEN в начале файла.")
+    if not TOKEN: raise SystemExit("Set TELEGRAM_BOT_TOKEN in Render Environment.")
     threading.Thread(target=health, daemon=True).start()
     threading.Thread(target=auto, daemon=True).start()
     print("Bot started"); off = None
