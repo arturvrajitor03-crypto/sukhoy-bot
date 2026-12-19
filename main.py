@@ -1,17 +1,24 @@
+#!/usr/bin/env python3
+# Telegram gold signal bot (compact, one file)
+# pip install pandas numpy requests pillow
+# 1) Paste your token below  2) python3 telegram_gold_bot_lite.py
 import json, os, threading, time
 from pathlib import Path
 import numpy as np, pandas as pd, requests
 
-TOKEN = "9238067002:AAEN0jfZWXCt-RCqdyBx6t6x1hjyei9wZH0"
+TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "") or "ВСТАВЬ_СВОЙ_ТОКЕН_СЮДА"
 API = f"https://api.telegram.org/bot{TOKEN}"
 LOT = 0.10
 SUBS = Path(__file__).with_name("subs.json")
 KEYS = {"keyboard": [[{"text": "📊 СИГНАЛ"}, {"text": "🚀 ИМПУЛЬС"}],
-                     [{"text": "💰 ЦЕНА"}, {"text": "📡 СТАТУС"}]],
+                     [{"text": "💰 ЦЕНА"}, {"text": "📡 СТАТУС"}],
+                     [{"text": "📰 НОВОСТИ"}, {"text": "🔄 ТРЕНД"}]],
         "resize_keyboard": True}
 BLACKOUT = [("2026-12-23 15:30", "2026-12-23 16:30"),
-            ("2026-12-24 15:30", "2026-12-24 16:15")]
+            ("2026-12-24 15:30", "2026-12-24 16:15"),
+            ("2026-12-25 00:00", "2026-12-26 00:00")]
 
+# ---------- market data ----------
 def fetch():
     url = "https://query1.finance.yahoo.com/v8/finance/chart/GC%3DF?interval=5m&range=10d"
     r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30).json()
@@ -56,7 +63,7 @@ def fetch():
     df["vol_avg"] = df.volume.shift(1).rolling(20).mean()
     return df
 
-def offset(df):
+def offset(df):  # GC=F minus spot, to show Bybit prices
     try:
         spot = float(requests.get("https://api.gold-api.com/price/XAU", timeout=10).json()["price"])
         off = float(df.close.iloc[-1]) - spot
@@ -69,6 +76,7 @@ def offset(df):
     except Exception:
         return 20.0
 
+# ---------- strategy ----------
 def trend_signal(df, i):
     r, p = df.iloc[i], df.iloc[i-1]
     if not r.session or pd.isna(r.ema50) or r.adx < 30: return None
@@ -111,6 +119,7 @@ def levels(df, i, side, entry, strategy):
         risk = min(max(abs(entry-swing), .8*r.atr), 1.6*r.atr)
     return entry - s*risk, entry + s*2*risk, risk
 
+# ---------- card picture ----------
 def card(df, i, side, entry, strategy):
     from PIL import Image, ImageDraw, ImageFont
     r = df.iloc[i]; sl, tp, risk = levels(df, i, side, entry, strategy)
@@ -121,15 +130,17 @@ def card(df, i, side, entry, strategy):
     accent = (46, 204, 113) if side == "BUY" else (255, 64, 64)
     for inset, wdt in [(24, 6), (48, 2), (70, 1)]:
         d.rectangle([inset, inset, W-inset, H-inset], outline=gold, width=wdt)
-    def font(size):
-        for n in ["/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
-                  "C:/Windows/Fonts/georgiab.ttf"]:
+    def font(size, bold=True):
+        names = ["/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
+                 "C:/Windows/Fonts/georgiab.ttf", "/System/Library/Fonts/Supplemental/Georgia Bold.ttf"]
+        for n in names:
             try: return ImageFont.truetype(n, size)
             except Exception: pass
         return ImageFont.load_default()
     def center(y, text, size, fill):
         d.text((W/2, y), text, font=font(size), fill=fill, anchor="mm")
-    b, sell = scores(df, i); cx = W//2
+    b, sell = scores(df, i)
+    cx = W//2
     d.polygon([(cx-90,190),(cx-90,110),(cx-45,155),(cx,95),(cx+45,155),(cx+90,110),(cx+90,190)], fill=gold)
     d.rectangle([cx-90,190,cx+90,208], fill=gold)
     center(270, "WALLY — XAUUSD", 58, gold)
@@ -155,6 +166,57 @@ def caption(df, i, side, entry, strategy):
     return (f"{'🟢' if side=='BUY' else '🔴'} {lab}{side} XAUUSD.s\n"
             f"Вход: {entry-off:.2f} · SL: {sl-off:.2f} · TP2: {tp-off:.2f}")
 
+
+# ---------- news (free RSS, no key needed) ----------
+NEWS_FEEDS = [
+    "https://www.forexlive.com/feed/news",
+    "https://feeds.marketwatch.com/marketwatch/topstories/",
+    "https://www.federalreserve.gov/feeds/press_all.xml",
+]
+NEWS_WORDS = ("gold", "fed", "federal reserve", "cpi", "inflation", "jobs report",
+              "nonfarm", "payroll", "interest rate", "powell", "dollar", "treasury",
+              "fomc", "gdp", "pce", "unemployment")
+
+def fetch_news(limit=8):
+    import xml.etree.ElementTree as ET
+    items = []
+    for url in NEWS_FEEDS:
+        try:
+            r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+            root = ET.fromstring(r.content)
+            for it in root.iter("item"):
+                title = (it.findtext("title") or "").strip()
+                low = title.lower()
+                junk = ("enforcement", "invites comment", "threshold", "former employee")
+                if title and not any(j in low for j in junk) and \
+                        any(w in low for w in NEWS_WORDS):
+                    score = sum(w in low for w in ("gold", "cpi", "fomc", "powell",
+                                "nonfarm", "payroll", "interest rate", "inflation"))
+                    items.append((-score, title))
+        except Exception:
+            pass
+    seen, out = set(), []
+    for _, t in sorted(items):
+        if t not in seen:
+            seen.add(t); out.append(t)
+    return out[:limit]
+
+def news_text():
+    items = fetch_news()
+    if not items:
+        return "📰 Важных новостей по золоту и доллару сейчас нет."
+    return "📰 НОВОСТИ (золото / доллар / ФРС)\n" + "\n".join("• " + t for t in items)
+
+def trend_text(df):
+    r = df.iloc[-1]
+    side = "вверх 🟢" if r.m15 > r.ema50 else "вниз 🔴"
+    strength = "сильный" if r.adx >= 30 else "средний" if r.adx >= 20 else "слабый (флэт)"
+    b, sell = scores(df, len(df) - 1)
+    return (f"🔄 ТРЕНД M15: {side}, {strength} (ADX {r.adx:.0f})\n"
+            f"Цена ≈ {r.close - offset(df):.2f} · EMA50 ≈ {r.ema50 - offset(df):.2f}\n"
+            f"RSI {r.rsi:.0f} · BUY {b}/5 · SELL {sell}/5")
+
+# ---------- telegram ----------
 def tg(method, **kw):
     return requests.post(f"{API}/{method}", json=kw, timeout=35).json()
 def send(chat, text): tg("sendMessage", chat_id=chat, text=text, reply_markup=KEYS)
@@ -166,6 +228,10 @@ def subs(): return set(json.loads(SUBS.read_text())) if SUBS.exists() else set()
 
 def check(chat, only=None):
     df = fetch(); i = len(df) - 2
+    age = (pd.Timestamp.now(tz="UTC") - df.ts.iloc[i]).total_seconds() / 60
+    if age > 20:  # weekend / stale data: never present an old bar as a signal
+        b, s = scores(df, i)
+        send(chat, f"Сейчас чистого сигнала нет (данные не свежие).\nBUY {b}/5 · SELL {s}/5"); return
     if only == "trend": side, strat = trend_signal(df, i), "trend"
     elif only == "impulse": side, strat = impulse_signal(df, i), "impulse"
     else: side, strat = pick(df, i)
@@ -177,16 +243,38 @@ def check(chat, only=None):
     except Exception: send(chat, caption(df, i, side, entry, strat))
 
 def auto():
-    sent = set()
+    sent, day, count, last = set(), None, 0, None
+    last_trend, seen_news = None, set()
     while True:
         try:
             now = pd.Timestamp.now(tz="Asia/Jerusalem"); mins = now.hour*60+now.minute
+            if day != now.date(): day, count, last = now.date(), 0, None
+            # 24/5 monitoring: trend change + important news alerts
+            if now.weekday() < 5 and now.minute % 5 == 2:
+                dfm = fetch(); rm = dfm.iloc[-1]
+                trend_now = "BUY" if rm.m15 > rm.ema50 else "SELL"
+                chats = subs()
+                if os.environ.get("TELEGRAM_CHAT_ID"):
+                    chats.add(int(os.environ["TELEGRAM_CHAT_ID"]))
+                if last_trend and trend_now != last_trend and rm.adx >= 20:
+                    for chat in chats:
+                        send(chat, f"🔄 СМЕНА ТРЕНДА M15: теперь {trend_now} "
+                                   f"(ADX {rm.adx:.0f})\n" + trend_text(dfm))
+                last_trend = trend_now
+                for title in fetch_news(20):
+                    if title not in seen_news:
+                        seen_news.add(title)
+                        if len(seen_news) > 5:  # skip the first batch at startup
+                            for chat in chats:
+                                send(chat, "📰 " + title)
             if now.weekday() < 5 and now.minute % 5 == 1 and (600 <= mins <= 790 or 960 <= mins <= 1150):
                 df = fetch(); i = len(df)-2
-                age = (pd.Timestamp.now(tz="UTC") - df.ts.iloc[i]).seconds/60
+                age = (pd.Timestamp.now(tz="UTC") - df.ts.iloc[i]).total_seconds()/60
                 side, strat = pick(df, i); key = f"{df.ts.iloc[i]}_{side}_{strat}"
-                if side and age <= 20 and key not in sent:
-                    sent.add(key); entry = float(df.close.iloc[i])
+                gap_ok = last is None or (now - last).total_seconds() >= 3600
+                if side and age <= 20 and key not in sent and count < 5 and gap_ok:
+                    sent.add(key); count += 1; last = now
+                    entry = float(df.close.iloc[i])
                     cap = caption(df, i, side, entry, strat)
                     try: pic = card(df, i, side, entry, strat)
                     except Exception: pic = None
@@ -214,9 +302,11 @@ def handle(chat, text):
         send(chat, f"📡 Тренд M15: {'вверх' if r.m15>r.ema50 else 'вниз'} (ADX {r.adx:.0f})\n"
                    f"RSI {r.rsi:.0f} · BUY {b}/5 · SELL {sell}/5\n"
                    f"Сессия: {r.session or 'вне торговых часов'}")
-    else: send(chat, "Команды: /signal /impulse /price /status /stop")
+    elif text in ("/news", "📰 НОВОСТИ"): send(chat, news_text())
+    elif text in ("/trend", "🔄 ТРЕНД"): send(chat, trend_text(fetch()))
+    else: send(chat, "Команды: /signal /impulse /price /status /news /trend /stop")
 
-def health():
+def health():  # Render Web Service must listen on $PORT, else deploy fails
     from http.server import BaseHTTPRequestHandler, HTTPServer
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
