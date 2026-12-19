@@ -2,11 +2,11 @@
 # Telegram-бот для передачи золотых сигналов (компактный, в одном файле)
 # pip install pandas numpy requests pillow
 # 1) Вставьте свой токен ниже 2) python3 telegram_gold_bot_lite.py
-импорт json, threading, time
+импорт json, os, threading, time
 from pathlib import Path
 import numpy as np, pandas as pd, requests
 
-TOKEN = "ВСТАВЬ_СВОЙ_ТОКЕН_СЮДА"
+TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "") или "ВСТАВЬ_СВОЙ_ТОКЕН_СЮДА"
 API = f"https://api.telegram.org/bot{TOKEN}"
 ЛОТ = 0.10
 SUBS = Path(__file__).with_name("subs.json")
