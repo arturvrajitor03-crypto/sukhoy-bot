@@ -6,7 +6,8 @@ import json, os, threading, time
 from pathlib import Path
 import numpy as np, pandas as pd, requests
 
-TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")  # token lives in Render Environment, never in code
+TOKEN = (os.environ.get("TELEGRAM_BOT_TOKEN") or os.environ.get("BOT_TOKEN")
+         or os.environ.get("TELEGRAM_TOKEN") or "")  # token in Render Environment, never in code
 API = f"https://api.telegram.org/bot{TOKEN}"
 LOT = 0.10
 SUBS = Path(__file__).with_name("subs.json")
@@ -254,8 +255,9 @@ def auto():
                 dfm = fetch(); rm = dfm.iloc[-1]
                 trend_now = "BUY" if rm.m15 > rm.ema50 else "SELL"
                 chats = subs()
-                if os.environ.get("TELEGRAM_CHAT_ID"):
-                    chats.add(int(os.environ["TELEGRAM_CHAT_ID"]))
+                chat_env = os.environ.get("TELEGRAM_CHAT_ID") or os.environ.get("CHAT_ID")
+                if chat_env:
+                    chats.add(int(chat_env))
                 if last_trend and trend_now != last_trend and rm.adx >= 20:
                     for chat in chats:
                         send(chat, f"🔄 СМЕНА ТРЕНДА M15: теперь {trend_now} "
@@ -279,8 +281,9 @@ def auto():
                     try: pic = card(df, i, side, entry, strat)
                     except Exception: pic = None
                     chats = subs()
-                    if os.environ.get("TELEGRAM_CHAT_ID"):
-                        chats.add(int(os.environ["TELEGRAM_CHAT_ID"]))
+                    chat_env = os.environ.get("TELEGRAM_CHAT_ID") or os.environ.get("CHAT_ID")
+                    if chat_env:
+                        chats.add(int(chat_env))
                     for chat in chats:
                         photo(chat, pic, cap) if pic else send(chat, cap)
         except Exception as e: print("auto error:", e)
@@ -315,7 +318,7 @@ def health():  # Render Web Service must listen on $PORT, else deploy fails
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
 
 if __name__ == "__main__":
-    if not TOKEN: raise SystemExit("Set TELEGRAM_BOT_TOKEN in Render Environment.")
+    if not TOKEN: raise SystemExit("Set BOT_TOKEN in Render Environment.")
     threading.Thread(target=health, daemon=True).start()
     threading.Thread(target=auto, daemon=True).start()
     print("Bot started"); off = None
