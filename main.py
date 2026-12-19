@@ -6,7 +6,7 @@
 from pathlib import Path
 import numpy as np, pandas as pd, requests
 
-TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "") или "ВСТАВЬ_СВОЙ_ТОКЕН_СЮДА"
+TOKEN = 9238067002:"AAEN0jfZWXCt-RCqdyBx6t6x1hjyei9wZH0"
 API = f"https://api.telegram.org/bot{TOKEN}"
 ЛОТ = 0.10
 SUBS = Path(__file__).with_name("subs.json")
