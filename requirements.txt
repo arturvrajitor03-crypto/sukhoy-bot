@@ -1,4 +1,4 @@
 pandas
 numpy
-запросы
-подушка
+requests
+pillow
