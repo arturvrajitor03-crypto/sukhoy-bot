@@ -11,7 +11,7 @@ SUBS = Path(__file__).with_name("subs.json")
 KEYS = {"keyboard": [[{"text": "📊 СИГНАЛ"}, {"text": "🚀 ИМПУЛЬС"}],
                      [{"text": "💰 ЦЕНА"}, {"text": "📡 СТАТУС"}],
                      [{"text": "📰 НОВОСТИ"}, {"text": "🔄 ТРЕНД"}],
-                     [{"text": "❓ ПОЧЕМУ НЕТ СИГНАЛА"}]],
+                     [{"text": "❓ ПОЧЕМУ НЕТ СИГНАЛА"}, {"text": "📈 СТАТИСТИКА"}]],
         "resize_keyboard": True}
 BLACKOUT = [("2026-12-23 15:00", "2026-12-23 16:30"),
             ("2026-12-24 15:00", "2026-12-24 16:15"),
@@ -272,9 +272,7 @@ def check(chat, only=None):
     if age > 20:
         b, s = scores(df, i)
         send(chat, f"Сейчас чистого сигнала нет (данные не свежие).\nBUY {b}/5 · SELL {s}/5"); return
-    if only == "trend": side, strat = trend_signal(df, i), "trend"
-    elif only == "impulse": side, strat = impulse_signal(df, i), "impulse"
-    else: side, strat = pick(df, i)
+    side, strat = pick(df, i)
     if not side:
         b, s = scores(df, i)
         send(chat, f"Сейчас чистого сигнала нет.\nBUY {b}/5 · SELL {s}/5"); return
@@ -283,6 +281,8 @@ def check(chat, only=None):
     except Exception: send(chat, caption(df, i, side, entry, strat))
 
 OPEN = {}
+JOURNAL = []
+LOSS = {"streak": 0, "day": None}
 def tp_card(title, side, price, entry):
     from PIL import Image, ImageDraw, ImageFont
     assets = Path(__file__).with_name("assets")
@@ -325,8 +325,15 @@ def check_tp(chats):
     if not hit and not sl_hit: return
     if sl_hit and not hit:
         title, price = "СТОП-ЛОСС", OPEN["sl"]; done = True
+        JOURNAL.append("BE" if OPEN.get("be") else "SL")
+        LOSS["streak"] = 0 if OPEN.get("be") else LOSS["streak"] + 1
+        LOSS["day"] = str(pd.Timestamp.now(tz="Asia/Jerusalem").date())
     else:
         title, price = titles[hit], OPEN[hit]; OPEN["hit"].append(hit); done = hit=="tp3"
+        JOURNAL.append(hit.upper()); LOSS["streak"] = 0
+        if hit == "tp1" and not OPEN.get("be"):
+            OPEN["be"] = True; OPEN["sl"] = OPEN["entry"]
+            title = "ПЕРВЫЙ ТЕЙК · СТОП В БЕЗУБЫТОК"
     off = OPEN.get("off", 20.0)
     cap = f"{title} · {OPEN['side']} XAUUSD.s · цена {price-off:.2f}"
     try: pic = tp_card(title, OPEN["side"], price-off, OPEN["entry"]-off)
@@ -376,7 +383,8 @@ def auto():
                 age = (pd.Timestamp.now(tz="UTC") - df.ts.iloc[i]).total_seconds()/60
                 side, strat = pick(df, i); key = f"{df.ts.iloc[i]}_{side}_{strat}"
                 gap_ok = last is None or (now - last).total_seconds() >= 1800
-                if side and age <= 20 and key not in sent and count < 20 and gap_ok:
+                loss_stop = LOSS["streak"] >= 3 and LOSS["day"] == str(now.date())
+                if side and age <= 20 and key not in sent and count < 20 and gap_ok and not loss_stop:
                     sent.add(key); count += 1; last = now
                     entry = float(df.close.iloc[i])
                     sl_, tp_, risk_ = levels(df, i, side, entry, strat)
@@ -402,8 +410,8 @@ def handle(chat, text):
         send(chat, "🔔 Автосигналы по золоту включены. Пн–пт 24/5.")
     elif text == "/stop":
         s.discard(chat); SUBS.write_text(json.dumps(sorted(s))); send(chat, "Выключено.")
-    elif text in ("/signal", "📊 СИГНАЛ"): check(chat, "trend")
-    elif text in ("/impulse", "🚀 ИМПУЛЬС"): check(chat, "impulse")
+    elif text in ("/signal", "📊 СИГНАЛ"): check(chat)
+    elif text in ("/impulse", "🚀 ИМПУЛЬС"): check(chat)
     elif text in ("/price", "💰 ЦЕНА"):
         df = fetch(); send(chat, f"💰 Bybit XAUUSD.s ≈ {df.close.iloc[-1]-offset(df):.2f}")
     elif text in ("/status", "📡 СТАТУС"):
@@ -414,7 +422,13 @@ def handle(chat, text):
     elif text in ("/news", "📰 НОВОСТИ"): send(chat, news_text())
     elif text in ("/trend", "🔄 ТРЕНД"): send(chat, trend_text(fetch()))
     elif text in ("/why", "❓ ПОЧЕМУ НЕТ СИГНАЛА"): send(chat, why_text(fetch()))
-    else: send(chat, "Команды: /signal /impulse /price /status /news /trend /why /stop")
+    elif text in ("/stats", "📈 СТАТИСТИКА"):
+        from collections import Counter
+        c = Counter(JOURNAL)
+        send(chat, f"📈 СТАТИСТИКА С ЗАПУСКА\nTP1: {c['TP1']} · TP2: {c['TP2']} · TP3: {c['TP3']}\n"
+                   f"Стопов: {c['SL']} · Безубыток: {c['BE']}\n"
+                   f"Серия убытков: {LOSS['streak']}")
+    else: send(chat, "Команды: /signal /impulse /price /status /news /trend /why /stats /stop")
 
 def health():
     from http.server import BaseHTTPRequestHandler, HTTPServer
