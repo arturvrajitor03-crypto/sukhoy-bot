@@ -147,26 +147,37 @@ def levels(df, i, side, entry, strategy):
 
 def card(df, i, side, entry, strategy):
     from PIL import Image, ImageDraw, ImageFont
-    r = df.iloc[i]; sl, tp, risk = levels(df, i, side, entry, strategy)
+    art_path = Path(__file__).with_name("assets") / ("buy_new.webp" if side=="BUY" else "sell_new.webp")
+    sl, tp, risk = levels(df, i, side, entry, strategy)
     off, s = offset(df), 1 if side == "BUY" else -1
+    def font(size):
+        for n in ["/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf"]:
+            try: return ImageFont.truetype(n, size)
+            except Exception: pass
+        return ImageFont.load_default()
+    if art_path.exists():
+        a = Image.open(art_path).convert("RGB"); a.thumbnail((1080,1080))
+        img = Image.new("RGB",(1080,1750),(0,0,0)); img.paste(a,((1080-a.width)//2,0))
+        d = ImageDraw.Draw(img)
+        def c(y,t,size,fill):
+            d.text((540,y),t,font=font(size),fill=fill,anchor="mm",stroke_width=3,stroke_fill=(0,0,0))
+        lab = "ИМПУЛЬС " if strategy=="impulse" else ""
+        c(1160,f"{lab}{side} · ВХОД {entry-off:.2f}",78,(212,175,55))
+        c(1270,f"SL {sl-off:.2f}",72,(255,90,90))
+        c(1380,f"TP1 {entry-off+s*risk:.2f}",72,(120,255,170))
+        c(1490,f"TP2 {tp-off:.2f}",72,(120,255,170))
+        c(1600,f"TP3 {entry-off+s*3*risk:.2f}",72,(120,255,170))
+        path = Path(__file__).with_name("signal_card.png"); img.save(path); return path
+    r = df.iloc[i]
     W, H = 1000, 1400
     img = Image.new("RGB", (W, H), (5, 5, 8)); d = ImageDraw.Draw(img)
     gold, cream = (212, 175, 55), (245, 230, 190)
     accent = (46, 204, 113) if side == "BUY" else (255, 64, 64)
     for inset, wdt in [(24, 6), (48, 2), (70, 1)]:
         d.rectangle([inset, inset, W-inset, H-inset], outline=gold, width=wdt)
-    def font(size, bold=True):
-        names = ["/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
-                 "C:/Windows/Fonts/georgiab.ttf", "/System/Library/Fonts/Supplemental/Georgia Bold.ttf"]
-        for n in names:
-            try: return ImageFont.truetype(n, size)
-            except Exception: pass
-        try: return ImageFont.load_default(size=size)
-        except TypeError: return ImageFont.load_default()
     def center(y, text, size, fill):
         d.text((W/2, y), text, font=font(size), fill=fill, anchor="mm")
-    b, sell = scores(df, i)
-    cx = W//2
+    b, sell = scores(df, i); cx = W//2
     d.polygon([(cx-90,190),(cx-90,110),(cx-45,155),(cx,95),(cx+45,155),(cx+90,110),(cx+90,190)], fill=gold)
     d.rectangle([cx-90,190,cx+90,208], fill=gold)
     center(270, "СУХОЙ · XAUUSD", 58, gold)
@@ -181,8 +192,6 @@ def card(df, i, side, entry, strategy):
     for text, col in rows:
         center(y, text, 66, col); y += 105
     center(y+20, f"ЛОТ {LOT:.2f} · РИСК ПО SL: {risk*LOT*100:.0f}", 40, cream)
-    if strategy == "impulse":
-        center(y+90, "ранний вход · половинный размер", 34, gold)
     center(H-90, "Цены под Bybit", 32, (150,150,150))
     path = Path(__file__).with_name("signal_card.png"); img.save(path); return path
 
@@ -207,8 +216,7 @@ def fetch_news(limit=8):
             r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
             root = ET.fromstring(r.content)
             for it in root.iter("item"):
-                title = (it.findtext("title") or "").strip()
-                low = title.lower()
+                title = (it.findtext("title") or "").strip(); low = title.lower()
                 junk = ("enforcement", "invites comment", "threshold", "former employee")
                 if title and not any(j in low for j in junk) and any(w in low for w in NEWS_WORDS):
                     score = sum(w in low for w in ("gold", "cpi", "fomc", "powell",
@@ -238,20 +246,15 @@ def trend_text(df):
             f"RSI {r.rsi:.0f} · BUY {b}/5 · SELL {sell}/5")
 
 def why_text(df):
-    i = len(df) - 2; r = df.iloc[i]
-    b, sell = scores(df, i)
+    i = len(df) - 2; r = df.iloc[i]; b, sell = scores(df, i)
     lines = ["❓ ПОЧЕМУ НЕТ СИГНАЛА",
              f"Цена ≈ {r.close - offset(df):.2f} · сессия: {r.session or 'новостная пауза'}",
              f"Тренд M15: {'вверх' if r.m15 > r.ema50 else 'вниз'} · ADX {r.adx:.0f} (нужно 25, импульс 20)",
              f"RSI {r.rsi:.0f} · BUY {b}/5 · SELL {sell}/5"]
-    if not r.session:
-        lines.append("Причина: новостная пауза.")
-    elif r.adx < 20:
-        lines.append("Причина: тренд слабый, рынок во флэте.")
-    elif r.adx < 25:
-        lines.append("Причина: тренд есть, но не сильный. Основной сигнал ждёт ADX 25.")
-    else:
-        lines.append("Тренд сильный, ждём откат к EMA20.")
+    if not r.session: lines.append("Причина: новостная пауза.")
+    elif r.adx < 20: lines.append("Причина: тренд слабый, рынок во флэте.")
+    elif r.adx < 25: lines.append("Причина: тренд есть, но не сильный. Основной сигнал ждёт ADX 25.")
+    else: lines.append("Тренд сильный, ждём откат к EMA20.")
     return "\n".join(lines)
 
 def tg(method, **kw):
@@ -279,38 +282,89 @@ def check(chat, only=None):
     try: photo(chat, card(df, i, side, entry, strat), caption(df, i, side, entry, strat))
     except Exception: send(chat, caption(df, i, side, entry, strat))
 
+OPEN = {}
+def tp_card(title, side, price, entry):
+    from PIL import Image, ImageDraw, ImageFont
+    assets = Path(__file__).with_name("assets")
+    if "СТОП" in title: src = assets / "stop_new.webp"
+    elif "ТРЕТИЙ" in title: src = assets / "tp3_new.webp"
+    elif "ВТОРОЙ" in title: src = assets / "tp2_new.webp"
+    else: src = assets / "tp1_new.webp"
+    img = Image.new("RGB",(1080,1600),(0,0,0))
+    if src.exists():
+        a = Image.open(src).convert("RGB"); a.thumbnail((1080,1080))
+        img.paste(a,((1080-a.width)//2,0))
+    d = ImageDraw.Draw(img)
+    def font(size):
+        for n in ["/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf"]:
+            try: return ImageFont.truetype(n,size)
+            except Exception: pass
+        return ImageFont.load_default()
+    def center(y,text,size,fill):
+        d.text((540,y),text,font=font(size),fill=fill,anchor="mm",stroke_width=3,stroke_fill=(0,0,0))
+    words = title.split()
+    if len(words) >= 3:
+        center(1180," ".join(words[:2]),92,(212,175,55)); center(1295," ".join(words[2:]),92,(212,175,55))
+    else:
+        center(1230,title,110,(255,80,80))
+    center(1430,f"{side} · {price:.2f}",84,(212,175,55))
+    center(1530,f"Вход был: {entry:.2f}",48,(245,230,190))
+    path = Path(__file__).with_name("tp_card.png"); img.save(path); return path
+
+def check_tp(chats):
+    if not OPEN: return
+    df = fetch(); r = df.iloc[-2]; sgn = 1 if OPEN["side"]=="BUY" else -1
+    titles = {"tp1":"ПЕРВЫЙ ТЕЙК ДОСТИГНУТ","tp2":"ВТОРОЙ ТЕЙК ДОСТИГНУТ","tp3":"ТРЕТИЙ ТЕЙК ДОСТИГНУТ"}
+    hit = None
+    for name in ("tp1","tp2","tp3"):
+        if name not in OPEN["hit"] and ((sgn==1 and r.high>=OPEN[name]) or (sgn==-1 and r.low<=OPEN[name])):
+            hit = name; break
+    sl_hit = (sgn==1 and r.low<=OPEN["sl"]) or (sgn==-1 and r.high>=OPEN["sl"])
+    if not hit and not sl_hit: return
+    if sl_hit and not hit:
+        title, price = "СТОП-ЛОСС", OPEN["sl"]; done = True
+    else:
+        title, price = titles[hit], OPEN[hit]; OPEN["hit"].append(hit); done = hit=="tp3"
+    off = OPEN.get("off", 20.0)
+    cap = f"{title} · {OPEN['side']} XAUUSD.s · цена {price-off:.2f}"
+    try: pic = tp_card(title, OPEN["side"], price-off, OPEN["entry"]-off)
+    except Exception: pic = None
+    for chat in chats:
+        photo(chat, pic, cap) if pic else send(chat, cap)
+    if done: OPEN.clear()
+
 def auto():
     sent, day, count, last = set(), None, 0, None
     last_trend, seen_news = None, set()
     while True:
         try:
-            now = pd.Timestamp.now(tz="Asia/Jerusalem"); mins = now.hour*60+now.minute
+            now = pd.Timestamp.now(tz="Asia/Jerusalem")
             if day != now.date(): day, count, last = now.date(), 0, None
+            if now.weekday() < 5 and now.minute % 5 == 4 and OPEN:
+                chats_tp = subs()
+                ce = os.environ.get("TELEGRAM_CHAT_ID") or os.environ.get("CHAT_ID")
+                if ce: chats_tp.add(int(ce))
+                check_tp(chats_tp)
             if now.weekday() < 5 and now.minute % 5 == 2:
                 dfm = fetch(); rm = dfm.iloc[-2]
                 trend_now = "BUY" if rm.m15 > rm.ema50 + .25*rm.atr else "SELL" if rm.m15 < rm.ema50 - .25*rm.atr else last_trend
                 chats = subs()
                 chat_env = os.environ.get("TELEGRAM_CHAT_ID") or os.environ.get("CHAT_ID")
-                if chat_env:
-                    chats.add(int(chat_env))
+                if chat_env: chats.add(int(chat_env))
                 if last_trend and trend_now != last_trend and rm.adx >= 20:
                     for chat in chats:
-                        send(chat, f"🔄 СМЕНА ТРЕНДА M15: теперь {trend_now} "
-                                   f"(ADX {rm.adx:.0f})\n" + trend_text(dfm))
+                        send(chat, f"🔄 СМЕНА ТРЕНДА M15: теперь {trend_now} (ADX {rm.adx:.0f})\n" + trend_text(dfm))
                 last_trend = trend_now
                 fresh = [t for t in fetch_news(20) if t not in seen_news]
                 if seen_news:
                     for title in fresh:
-                        for chat in chats:
-                            send(chat, "📰 " + title)
+                        for chat in chats: send(chat, "📰 " + title)
                 seen_news.update(fresh)
             if now.weekday() < 5 and now.minute % 5 == 3:
                 dfp = fetch(); ip = len(dfp) - 2; rp = dfp.iloc[ip]
-                bp, sp = scores(dfp, ip)
-                keyp = f"pre_{now:%Y-%m-%d_%H}"
+                bp, sp = scores(dfp, ip); keyp = f"pre_{now:%Y-%m-%d_%H}"
                 if rp.adx >= 20 and max(bp, sp) >= 4 and keyp not in sent:
-                    sent.add(keyp)
-                    chats = subs()
+                    sent.add(keyp); chats = subs()
                     chat_env = os.environ.get("TELEGRAM_CHAT_ID") or os.environ.get("CHAT_ID")
                     if chat_env: chats.add(int(chat_env))
                     for chat in chats:
@@ -323,13 +377,17 @@ def auto():
                 if side and age <= 20 and key not in sent and count < 20 and gap_ok:
                     sent.add(key); count += 1; last = now
                     entry = float(df.close.iloc[i])
+                    sl_, tp_, risk_ = levels(df, i, side, entry, strat)
+                    sgn_ = 1 if side=="BUY" else -1
+                    OPEN.update({"side":side,"entry":entry,"sl":sl_,
+                                 "tp1":entry+sgn_*risk_,"tp2":tp_,
+                                 "tp3":entry+sgn_*3*risk_,"hit":[],"off":offset(df)})
                     cap = caption(df, i, side, entry, strat)
                     try: pic = card(df, i, side, entry, strat)
                     except Exception: pic = None
                     chats = subs()
                     chat_env = os.environ.get("TELEGRAM_CHAT_ID") or os.environ.get("CHAT_ID")
-                    if chat_env:
-                        chats.add(int(chat_env))
+                    if chat_env: chats.add(int(chat_env))
                     for chat in chats:
                         photo(chat, pic, cap) if pic else send(chat, cap)
         except Exception as e: print("auto error:", e)
