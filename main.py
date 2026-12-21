@@ -56,9 +56,7 @@ def fetch():
     df = pd.merge_asof(df, m[["from","close","ema50","slope","adx"]].rename(
         columns={"close":"m15"}), left_on="ts", right_on="from", direction="backward")
     df["local"] = df.ts.dt.tz_convert("Asia/Jerusalem")
-    mins = df.local.dt.hour*60 + df.local.dt.minute
-    df["session"] = np.where((mins>=600)&(mins<780), "London",
-                    np.where((mins>=900)&(mins<1140), "New York", ""))
+    df["session"] = "24/5"
     for a_, b_ in BLACKOUT:
         df.loc[(df.local.dt.tz_localize(None) >= a_) &
                (df.local.dt.tz_localize(None) < b_), "session"] = ""
@@ -82,7 +80,7 @@ def offset(df):
 
 def trend_signal(df, i):
     r, p = df.iloc[i], df.iloc[i-1]
-    if not r.session or pd.isna(r.ema50) or r.adx < 30: return None
+    if not r.session or pd.isna(r.ema50) or r.adx < 25: return None
     body, rng = abs(r.close-r.open), max(r.high-r.low, 1e-9)
     buy = (r.m15 > r.ema50 + r.atr and r.slope > 0 and p.low <= p.ema20 + .15*p.atr
            and r.close > r.ema20 and r.close > p.high and 45 <= r.rsi <= 65
@@ -229,15 +227,15 @@ def why_text(df):
     i = len(df) - 2; r = df.iloc[i]
     b, sell = scores(df, i)
     lines = ["WHY NO SIGNAL",
-             f"Price {r.close - offset(df):.2f} - session: {r.session or 'closed'}",
-             f"Trend M15: {'up' if r.m15 > r.ema50 else 'down'} - ADX {r.adx:.0f} (need 30, impulse 20)",
+             f"Price {r.close - offset(df):.2f} - session: {r.session or 'news blackout'}",
+             f"Trend M15: {'up' if r.m15 > r.ema50 else 'down'} - ADX {r.adx:.0f} (need 25, impulse 20)",
              f"RSI {r.rsi:.0f} - BUY {b}/5 - SELL {sell}/5"]
     if not r.session:
-        lines.append("Reason: outside sessions 10:00-13:00 and 15:00-19:00.")
+        lines.append("Reason: news blackout.")
     elif r.adx < 20:
         lines.append("Reason: trend too weak, flat market.")
-    elif r.adx < 30:
-        lines.append("Reason: trend exists but not strong. Main signal waits ADX 30.")
+    elif r.adx < 25:
+        lines.append("Reason: trend exists but not strong. Main signal waits ADX 25.")
     else:
         lines.append("Trend strong, waiting pullback to EMA20.")
     return "\n".join(lines)
@@ -292,7 +290,7 @@ def auto():
                         for chat in chats:
                             send(chat, "NEWS: " + title)
                 seen_news.update(fresh)
-            if now.weekday() < 5 and now.minute % 5 == 3 and (600 <= mins <= 780 or 900 <= mins <= 1140):
+            if now.weekday() < 5 and now.minute % 5 == 3:
                 dfp = fetch(); ip = len(dfp) - 2; rp = dfp.iloc[ip]
                 bp, sp = scores(dfp, ip)
                 keyp = f"pre_{now:%Y-%m-%d_%H}"
@@ -303,7 +301,7 @@ def auto():
                     if chat_env: chats.add(int(chat_env))
                     for chat in chats:
                         send(chat, "ALMOST SIGNAL: trend strengthening.\n" + why_text(dfp))
-            if now.weekday() < 5 and now.minute % 5 == 1 and (600 <= mins <= 790 or 900 <= mins <= 1150):
+            if now.weekday() < 5 and now.minute % 5 == 1:
                 df = fetch(); i = len(df)-2
                 age = (pd.Timestamp.now(tz="UTC") - df.ts.iloc[i]).total_seconds()/60
                 side, strat = pick(df, i); key = f"{df.ts.iloc[i]}_{side}_{strat}"
@@ -327,7 +325,7 @@ def handle(chat, text):
     s = subs()
     if text == "/start":
         s.add(chat); SUBS.write_text(json.dumps(sorted(s)))
-        send(chat, "Gold auto signals ON. Mon-Fri 10:00-13:00 and 15:00-19:00.")
+        send(chat, "Gold auto signals ON. Mon-Fri 24/5.")
     elif text == "/stop":
         s.discard(chat); SUBS.write_text(json.dumps(sorted(s))); send(chat, "Off.")
     elif text in ("/signal", "📊 СИГНАЛ"): check(chat, "trend")
@@ -338,7 +336,7 @@ def handle(chat, text):
         df = fetch(); r = df.iloc[-1]; b, sell = scores(df, len(df)-1)
         send(chat, f"Trend M15: {'up' if r.m15>r.ema50 else 'down'} (ADX {r.adx:.0f})\n"
                    f"RSI {r.rsi:.0f} - BUY {b}/5 - SELL {sell}/5\n"
-                   f"Session: {r.session or 'closed'}")
+                   f"Session: {r.session or 'news blackout'}")
     elif text in ("/news", "📰 НОВОСТИ"): send(chat, news_text())
     elif text in ("/trend", "🔄 ТРЕНД"): send(chat, trend_text(fetch()))
     elif text in ("/why", "❓ ПОЧЕМУ НЕТ СИГНАЛА"): send(chat, why_text(fetch()))
