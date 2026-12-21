@@ -147,7 +147,7 @@ def levels(df, i, side, entry, strategy):
 
 def card(df, i, side, entry, strategy):
     from PIL import Image, ImageDraw, ImageFont
-    art_path = Path(__file__).with_name("assets") / ("buy_new.webp" if side=="BUY" else "sell_new.webp")
+    art_path = Path(__file__).with_name("assets") / ("IMG-20261221-WA3088.jpg" if side=="BUY" else "IMG-20261221-WA7728.jpg")
     sl, tp, risk = levels(df, i, side, entry, strategy)
     off, s = offset(df), 1 if side == "BUY" else -1
     def font(size):
@@ -286,13 +286,15 @@ OPEN = {}
 def tp_card(title, side, price, entry):
     from PIL import Image, ImageDraw, ImageFont
     assets = Path(__file__).with_name("assets")
-    if "СТОП" in title: src = assets / "stop_new.webp"
-    elif "ТРЕТИЙ" in title: src = assets / "tp3_new.webp"
-    elif "ВТОРОЙ" in title: src = assets / "tp2_new.webp"
-    else: src = assets / "tp1_new.webp"
+    if "СТОП" in title: src = assets / "IMG-20261221-WA6115.jpg"
+    elif "ТРЕТИЙ" in title: src = assets / "IMG-20261221-WA2169.jpg"
+    elif "ВТОРОЙ" in title: src = assets / "IMG-20261221-WA7383.jpg"
+    else: src = assets / "IMG-20261221-WA3370.jpg"
     img = Image.new("RGB",(1080,1600),(0,0,0))
     if src.exists():
-        a = Image.open(src).convert("RGB"); a.thumbnail((1080,1080))
+        a = Image.open(src).convert("RGB")
+        if a.size == (1080, 1600): a = a.crop((0, 0, 1080, 1080))
+        a.thumbnail((1080,1080))
         img.paste(a,((1080-a.width)//2,0))
     d = ImageDraw.Draw(img)
     def font(size):
