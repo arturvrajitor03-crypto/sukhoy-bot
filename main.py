@@ -55,6 +55,10 @@ def fetch():
     m["from"] = m.ts + pd.Timedelta(minutes=15)
     df = pd.merge_asof(df, m[["from","close","ema50","slope","adx"]].rename(
         columns={"close":"m15"}), left_on="ts", right_on="from", direction="backward")
+    h = df.set_index("ts").resample("60min").agg(close=("close","last")).dropna().reset_index()
+    h["h1_ema50"] = ema(h.close, 50); h["from_h"] = h.ts + pd.Timedelta(minutes=60)
+    df = pd.merge_asof(df, h[["from_h","close","h1_ema50"]].rename(columns={"close":"h1"}),
+        left_on="ts", right_on="from_h", direction="backward", suffixes=("","_h"))
     df["local"] = df.ts.dt.tz_convert("Asia/Jerusalem")
     df["session"] = "24/5"
     for a_, b_ in BLACKOUT:
@@ -112,10 +116,19 @@ def momentum_signal(df, i):
             and r.close < p.low and 30 < r.rsi < 50 and r.close < r.open and body >= .5*rng)
     return "BUY" if buy else "SELL" if sell else None
 
+def score_signal(df, i):
+    r = df.iloc[i]
+    if not r.session or pd.isna(r.ema50) or pd.isna(r.h1_ema50): return None
+    b = sum([r.m15 > r.ema50, r.h1 > r.h1_ema50, r.close > r.ema20, r.rsi > 50, r.close > r.open])
+    sell = sum([r.m15 < r.ema50, r.h1 < r.h1_ema50, r.close < r.ema20, r.rsi < 50, r.close < r.open])
+    if sell >= 4 and sell > b: return "SELL"
+    if b >= 4 and b > sell: return "BUY"
+    return None
+
 def pick(df, i):
-    t, im, mo = trend_signal(df, i), impulse_signal(df, i), momentum_signal(df, i)
-    if len({x for x in (t, im, mo) if x}) > 1: return None, None
-    return (t, "trend") if t else (im or mo, "impulse") if (im or mo) else (None, None)
+    t, im, mo, sc = trend_signal(df, i), impulse_signal(df, i), momentum_signal(df, i), score_signal(df, i)
+    if len({x for x in (t, im, mo, sc) if x}) > 1: return None, None
+    return (t, "trend") if t else (im or mo, "impulse") if (im or mo) else (sc, "score") if sc else (None, None)
 
 def scores(df, i):
     r = df.iloc[i]
@@ -125,7 +138,8 @@ def scores(df, i):
 
 def levels(df, i, side, entry, strategy):
     r, p = df.iloc[i], df.iloc[i-1]; s = 1 if side == "BUY" else -1
-    if strategy == "impulse": risk = r.atr
+    if strategy == "score": risk = 1.5 * r.atr
+    elif strategy == "impulse": risk = r.atr
     else:
         swing = min(p.low, r.low) if s == 1 else max(p.high, r.high)
         risk = min(max(abs(entry-swing), .8*r.atr), 1.6*r.atr)
@@ -305,8 +319,8 @@ def auto():
                 df = fetch(); i = len(df)-2
                 age = (pd.Timestamp.now(tz="UTC") - df.ts.iloc[i]).total_seconds()/60
                 side, strat = pick(df, i); key = f"{df.ts.iloc[i]}_{side}_{strat}"
-                gap_ok = last is None or (now - last).total_seconds() >= 3600
-                if side and age <= 20 and key not in sent and count < 5 and gap_ok:
+                gap_ok = last is None or (now - last).total_seconds() >= 1800
+                if side and age <= 20 and key not in sent and count < 20 and gap_ok:
                     sent.add(key); count += 1; last = now
                     entry = float(df.close.iloc[i])
                     cap = caption(df, i, side, entry, strat)
