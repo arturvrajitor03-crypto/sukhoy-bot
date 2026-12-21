@@ -13,11 +13,17 @@ LOT = 0.10
 SUBS = Path(__file__).with_name("subs.json")
 KEYS = {"keyboard": [[{"text": "📊 СИГНАЛ"}, {"text": "🚀 ИМПУЛЬС"}],
                      [{"text": "💰 ЦЕНА"}, {"text": "📡 СТАТУС"}],
-                     [{"text": "📰 НОВОСТИ"}, {"text": "🔄 ТРЕНД"}]],
+                     [{"text": "📰 НОВОСТИ"}, {"text": "🔄 ТРЕНД"}],
+                     [{"text": "❓ ПОЧЕМУ НЕТ СИГНАЛА"}]],
         "resize_keyboard": True}
 BLACKOUT = [("2026-12-23 15:30", "2026-12-23 16:30"),
             ("2026-12-24 15:30", "2026-12-24 16:15"),
-            ("2026-12-25 00:00", "2026-12-26 00:00")]
+            ("2026-12-25 00:00", "2026-12-26 00:00"),
+            ("2027-01-08 15:30", "2027-01-08 16:30"),
+            ("2027-01-13 15:30", "2027-01-13 16:30"),
+            ("2027-01-14 15:30", "2027-01-14 16:15"),
+            ("2027-01-27 20:30", "2027-01-27 22:00"),
+            ("2027-01-28 15:30", "2027-01-28 16:30")]
 
 # ---------- market data ----------
 def fetch():
@@ -29,6 +35,7 @@ def fetch():
                        "close": q["close"], "volume": q["volume"]}).dropna().reset_index(drop=True)
     ema = lambda s, n: s.ewm(span=n, adjust=False).mean()
     df["ema20"] = ema(df.close, 20)
+    df["ema20_slope"] = df.ema20 - df.ema20.shift(3)
     d = df.close.diff()
     up = d.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
     dn = (-d.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
@@ -101,10 +108,22 @@ def impulse_signal(df, i):
             and r.close < r.open and body >= .6*rng and 25 < r.rsi < 45)
     return "BUY" if buy else "SELL" if sell else None
 
+def momentum_signal(df, i):
+    r, p = df.iloc[i], df.iloc[i-1]
+    if not r.session or pd.isna(r.ema50) or not r.vol_avg or r.adx < 18: return None
+    if r.volume < 1.5 * r.vol_avg: return None
+    body, rng = abs(r.close-r.open), max(r.high-r.low, 1e-9)
+    buy = (r.m15 > r.ema50 and r.slope > 0 and r.close > r.ema20 and r.ema20_slope > 0
+           and r.close > p.high and 50 < r.rsi < 70 and r.close > r.open and body >= .5*rng)
+    sell = (r.m15 < r.ema50 and r.slope < 0 and r.close < r.ema20 and r.ema20_slope < 0
+            and r.close < p.low and 30 < r.rsi < 50 and r.close < r.open and body >= .5*rng)
+    return "BUY" if buy else "SELL" if sell else None
+
+
 def pick(df, i):
-    t, im = trend_signal(df, i), impulse_signal(df, i)
-    if t and im and t != im: return None, None
-    return (t, "trend") if t else (im, "impulse") if im else (None, None)
+    t, im, mo = trend_signal(df, i), impulse_signal(df, i), momentum_signal(df, i)
+    if len({x for x in (t, im, mo) if x}) > 1: return None, None
+    return (t, "trend") if t else (im or mo, "impulse") if (im or mo) else (None, None)
 
 def scores(df, i):
     r = df.iloc[i]
@@ -137,7 +156,8 @@ def card(df, i, side, entry, strategy):
         for n in names:
             try: return ImageFont.truetype(n, size)
             except Exception: pass
-        return ImageFont.load_default()
+        try: return ImageFont.load_default(size=size)
+        except TypeError: return ImageFont.load_default()
     def center(y, text, size, fill):
         d.text((W/2, y), text, font=font(size), fill=fill, anchor="mm")
     b, sell = scores(df, i)
@@ -145,20 +165,20 @@ def card(df, i, side, entry, strategy):
     d.polygon([(cx-90,190),(cx-90,110),(cx-45,155),(cx,95),(cx+45,155),(cx+90,110),(cx+90,190)], fill=gold)
     d.rectangle([cx-90,190,cx+90,208], fill=gold)
     center(270, "WALLY — XAUUSD", 58, gold)
-    center(370, ("ИМПУЛЬС · " if strategy == "impulse" else "") + side, 84, accent)
+    center(370, ("IMPULSE - " if strategy == "impulse" else "") + side, 84, accent)
     center(450, f"BUY {b}/5 · SELL {sell}/5 · {r.local:%H:%M}", 36, cream)
     d.line([140, 520, W-140, 520], fill=gold, width=3)
-    rows = [(f"Вход: {entry-off:.2f}", cream), (f"SL: {sl-off:.2f}", (255,110,110)),
+    rows = [(f"ENTRY: {entry-off:.2f}", cream), (f"SL: {sl-off:.2f}", (255,110,110)),
             (f"TP1: {entry-off+s*risk:.2f}", (120,255,170)),
             (f"TP2: {tp-off:.2f}", (120,255,170)),
             (f"TP3: {entry-off+s*3*risk:.2f}", (120,255,170))]
     y = 640
     for text, col in rows:
         center(y, text, 66, col); y += 105
-    center(y+20, f"Лот {LOT:.2f} · риск при SL: {risk*LOT*100:.0f}", 40, cream)
+    center(y+20, f"LOT {LOT:.2f} - RISK AT SL: {risk*LOT*100:.0f}", 40, cream)
     if strategy == "impulse":
-        center(y+90, "ранний вход — размер в 2 раза меньше", 34, gold)
-    center(H-90, "цены под Bybit · сначала демо", 32, (150,150,150))
+        center(y+90, "early entry - half size", 34, gold)
+    center(H-90, "Bybit prices - demo first", 32, (150,150,150))
     path = Path(__file__).with_name("signal_card.png"); img.save(path); return path
 
 def caption(df, i, side, entry, strategy):
@@ -217,6 +237,24 @@ def trend_text(df):
             f"Цена ≈ {r.close - offset(df):.2f} · EMA50 ≈ {r.ema50 - offset(df):.2f}\n"
             f"RSI {r.rsi:.0f} · BUY {b}/5 · SELL {sell}/5")
 
+
+def why_text(df):
+    i = len(df) - 2; r = df.iloc[i]
+    b, sell = scores(df, i)
+    lines = [f"❓ ПОЧЕМУ НЕТ СИГНАЛА",
+             f"Цена ≈ {r.close - offset(df):.2f} · сессия: {r.session or 'вне сессий'}",
+             f"Тренд M15: {'вверх' if r.m15 > r.ema50 else 'вниз'} · ADX {r.adx:.0f} (нужно 30, импульс 20)",
+             f"RSI {r.rsi:.0f} · BUY {b}/5 · SELL {sell}/5"]
+    if not r.session:
+        lines.append("Причина: сейчас вне торговых сессий 10:00–13:00 и 16:00–19:00.")
+    elif r.adx < 20:
+        lines.append("Причина: тренд слишком слабый, рынок во флэте. Ждём усиления.")
+    elif r.adx < 30:
+        lines.append("Причина: тренд есть, но не сильный. Основной сигнал ждёт ADX 30, возможен только импульс с объёмом.")
+    else:
+        lines.append("Тренд сильный, ждём откат к EMA20 и подтверждающую свечу.")
+    return "\n".join(lines)
+
 # ---------- telegram ----------
 def tg(method, **kw):
     return requests.post(f"{API}/{method}", json=kw, timeout=35).json()
@@ -252,8 +290,8 @@ def auto():
             if day != now.date(): day, count, last = now.date(), 0, None
             # 24/5 monitoring: trend change + important news alerts
             if now.weekday() < 5 and now.minute % 5 == 2:
-                dfm = fetch(); rm = dfm.iloc[-1]
-                trend_now = "BUY" if rm.m15 > rm.ema50 else "SELL"
+                dfm = fetch(); rm = dfm.iloc[-2]  # closed bar
+                trend_now = "BUY" if rm.m15 > rm.ema50 + .25*rm.atr else "SELL" if rm.m15 < rm.ema50 - .25*rm.atr else last_trend
                 chats = subs()
                 chat_env = os.environ.get("TELEGRAM_CHAT_ID") or os.environ.get("CHAT_ID")
                 if chat_env:
@@ -263,12 +301,23 @@ def auto():
                         send(chat, f"🔄 СМЕНА ТРЕНДА M15: теперь {trend_now} "
                                    f"(ADX {rm.adx:.0f})\n" + trend_text(dfm))
                 last_trend = trend_now
-                for title in fetch_news(20):
-                    if title not in seen_news:
-                        seen_news.add(title)
-                        if len(seen_news) > 5:  # skip the first batch at startup
-                            for chat in chats:
-                                send(chat, "📰 " + title)
+                fresh = [t for t in fetch_news(20) if t not in seen_news]
+                if seen_news:  # first fetch after start only seeds, sends nothing
+                    for title in fresh:
+                        for chat in chats:
+                            send(chat, "📰 " + title)
+                seen_news.update(fresh)
+            if now.weekday() < 5 and now.minute % 5 == 3 and (600 <= mins <= 780 or 960 <= mins <= 1140):
+                dfp = fetch(); ip = len(dfp) - 2; rp = dfp.iloc[ip]
+                bp, sp = scores(dfp, ip)
+                keyp = f"pre_{now:%Y-%m-%d_%H}"
+                if rp.adx >= 20 and max(bp, sp) >= 4 and keyp not in sent:
+                    sent.add(keyp)
+                    chats = subs()
+                    chat_env = os.environ.get("TELEGRAM_CHAT_ID") or os.environ.get("CHAT_ID")
+                    if chat_env: chats.add(int(chat_env))
+                    for chat in chats:
+                        send(chat, "👀 ПОЧТИ СИГНАЛ: тренд усиливается, ждём подтверждение.\n" + why_text(dfp))
             if now.weekday() < 5 and now.minute % 5 == 1 and (600 <= mins <= 790 or 960 <= mins <= 1150):
                 df = fetch(); i = len(df)-2
                 age = (pd.Timestamp.now(tz="UTC") - df.ts.iloc[i]).total_seconds()/60
@@ -307,6 +356,7 @@ def handle(chat, text):
                    f"Сессия: {r.session or 'вне торговых часов'}")
     elif text in ("/news", "📰 НОВОСТИ"): send(chat, news_text())
     elif text in ("/trend", "🔄 ТРЕНД"): send(chat, trend_text(fetch()))
+    elif text in ("/why", "❓ ПОЧЕМУ НЕТ СИГНАЛА"): send(chat, why_text(fetch()))
     else: send(chat, "Команды: /signal /impulse /price /status /news /trend /stop")
 
 def health():  # Render Web Service must listen on $PORT, else deploy fails
