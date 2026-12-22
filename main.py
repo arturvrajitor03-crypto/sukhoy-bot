@@ -290,14 +290,15 @@ def trend_text(df):
     b, sell = scores(df, len(df) - 1)
     ab, _ = alignment(df, len(df)-2, "BUY"); asell, _ = alignment(df, len(df)-2, "SELL")
     return (f"🔄 ТРЕНД M15: {side}, {strength} (ADX {r.adx:.0f})\n"
-            f"Цена ≈ {r.close - offset(df):.2f} · EMA50 ≈ {r.ema50 - offset(df):.2f}\n"
+            f"Цена сейчас ≈ {r.close - offset(df):.2f} · EMA50 ≈ {r.ema50 - offset(df):.2f}\n"
             f"RSI {r.rsi:.0f} · BUY {b}/5 · SELL {sell}/5\n"
             f"Таймфреймы M1–H4: BUY {ab}/6 · SELL {asell}/6")
 
 def why_text(df):
     i = len(df) - 2; r = df.iloc[i]; b, sell = scores(df, i)
+    now_price = float(df.close.iloc[-1]) - offset(df)
     lines = ["❓ ПОЧЕМУ НЕТ СИГНАЛА",
-             f"Цена ≈ {r.close - offset(df):.2f} · сессия: {r.session or 'новостная пауза'}",
+             f"Цена сейчас ≈ {now_price:.2f} · сессия: {r.session or 'новостная пауза'}",
              f"Тренд M15: {'вверх' if r.m15 > r.ema50 else 'вниз'} · ADX {r.adx:.0f} (нужно 25, импульс 20)",
              f"RSI {r.rsi:.0f} · BUY {b}/5 · SELL {sell}/5"]
     ab, _ = alignment(df, i, "BUY"); asell, _ = alignment(df, i, "SELL")
@@ -306,7 +307,7 @@ def why_text(df):
     if not r.session:
         lines.append("Причина: новостная пауза.")
     elif sc:
-        lines.append(f"Score-сигнал {sc} есть. Снайпер ждёт 5/6 таймфреймов, импульс идёт отдельно.")
+        lines.append(f"Score-сигнал {sc} есть, но Снайпер его блокирует: таймфреймы не совпали 5/6.")
     elif r.adx < 20:
         lines.append("Причина: тренд слабый. Ждём импульс с объёмом или усиление тренда.")
     elif r.adx < 25:
@@ -524,7 +525,8 @@ def handle(chat, text):
     elif text in ("/status", "📡 СТАТУС"):
         df = fetch(); r = df.iloc[-1]; b, sell = scores(df, len(df)-1)
         ab, _ = alignment(df, len(df)-2, "BUY"); asell, _ = alignment(df, len(df)-2, "SELL")
-        send(chat, f"📡 GOLD AI PRO 20.0\nТренд M15: {'вверх' if r.m15>r.ema50 else 'вниз'} (ADX {r.adx:.0f})\n"
+        send(chat, f"📡 GOLD AI PRO 20.0\nЦена сейчас ≈ {r.close - offset(df):.2f}\n"
+                   f"Тренд M15: {'вверх' if r.m15>r.ema50 else 'вниз'} (ADX {r.adx:.0f})\n"
                    f"RSI {r.rsi:.0f} · BUY {b}/5 · SELL {sell}/5\n"
                    f"Таймфреймы M1–H4: BUY {ab}/6 · SELL {asell}/6\n"
                    f"Сессия: {r.session or 'новостная пауза'}")
