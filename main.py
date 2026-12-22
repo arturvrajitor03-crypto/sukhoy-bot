@@ -59,6 +59,11 @@ def fetch():
     h["h1_ema50"] = ema(h.close, 50); h["from_h"] = h.ts + pd.Timedelta(minutes=60)
     df = pd.merge_asof(df, h[["from_h","close","h1_ema50"]].rename(columns={"close":"h1"}),
         left_on="ts", right_on="from_h", direction="backward", suffixes=("","_h"))
+    for mins, name in [(30, "m30"), (240, "h4")]:
+        x = df.set_index("ts").resample(f"{mins}min").agg(close=("close","last")).dropna().reset_index()
+        x[name+"_ema50"] = ema(x.close, 50); x["from_"+name] = x.ts + pd.Timedelta(minutes=mins)
+        df = pd.merge_asof(df, x[["from_"+name,"close",name+"_ema50"]].rename(columns={"close":name}),
+            left_on="ts", right_on="from_"+name, direction="backward", suffixes=("","_x"))
     df["local"] = df.ts.dt.tz_convert("Asia/Jerusalem")
     df["session"] = "24/5"
     for a_, b_ in BLACKOUT:
@@ -125,10 +130,40 @@ def score_signal(df, i):
     if b >= 4 and b > sell: return "BUY"
     return None
 
+M1_CACHE = {"t": 0, "side": None}
+def m1_side():
+    if time.time() - M1_CACHE["t"] < 240: return M1_CACHE["side"]
+    side = None
+    try:
+        url = "https://query1.finance.yahoo.com/v8/finance/chart/GC%3DF?interval=1m&range=1d"
+        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=20).json()
+        q = r["chart"]["result"][0]["indicators"]["quote"][0]["close"]
+        c = pd.Series([x for x in q if x])
+        e = c.ewm(span=50, adjust=False).mean()
+        side = "BUY" if c.iloc[-2] > e.iloc[-2] else "SELL"
+    except Exception: pass
+    M1_CACHE.update(t=time.time(), side=side); return side
+
+def alignment(df, i, side):
+    r = df.iloc[i]; sgn = 1 if side == "BUY" else -1
+    checks = [m1_side() == side,
+              (r.close - r.ema20) * sgn > 0,
+              (r.m15 - r.ema50) * sgn > 0,
+              (r.m30 - r.m30_ema50) * sgn > 0,
+              (r.h1 - r.h1_ema50) * sgn > 0,
+              (r.h4 - r.h4_ema50) * sgn > 0]
+    return sum(checks), checks
+
 def pick(df, i):
     t, im, mo, sc = trend_signal(df, i), impulse_signal(df, i), momentum_signal(df, i), score_signal(df, i)
     if len({x for x in (t, im, mo, sc) if x}) > 1: return None, None
-    return (t, "trend") if t else (im or mo, "impulse") if (im or mo) else (sc, "score") if sc else (None, None)
+    side, strat = ((t, "trend") if t else (im or mo, "impulse") if (im or mo)
+                   else (sc, "score") if sc else (None, None))
+    if not side: return None, None
+    n, checks = alignment(df, i, side)
+    if n < 5 or not (checks[2] and checks[4] and checks[5]): return None, None
+    if strat == "score" and df.iloc[i].adx < 18: return None, None
+    return side, strat
 
 def scores(df, i):
     r = df.iloc[i]
@@ -168,8 +203,7 @@ def card(df, i, side, entry, strategy):
         c(1490,f"TP2 {tp-off:.2f}",72,(120,255,170))
         c(1600,f"TP3 {entry-off+s*3*risk:.2f}",72,(120,255,170))
         path = Path(__file__).with_name("signal_card.png"); img.save(path); return path
-    r = df.iloc[i]
-    W, H = 1000, 1400
+    r = df.iloc[i]; W, H = 1000, 1400
     img = Image.new("RGB", (W, H), (5, 5, 8)); d = ImageDraw.Draw(img)
     gold, cream = (212, 175, 55), (245, 230, 190)
     accent = (46, 204, 113) if side == "BUY" else (255, 64, 64)
@@ -241,9 +275,11 @@ def trend_text(df):
     side = "вверх 🟢" if r.m15 > r.ema50 else "вниз 🔴"
     strength = "сильный" if r.adx >= 25 else "средний" if r.adx >= 20 else "слабый"
     b, sell = scores(df, len(df) - 1)
+    ab, _ = alignment(df, len(df)-2, "BUY"); asell, _ = alignment(df, len(df)-2, "SELL")
     return (f"🔄 ТРЕНД M15: {side}, {strength} (ADX {r.adx:.0f})\n"
             f"Цена ≈ {r.close - offset(df):.2f} · EMA50 ≈ {r.ema50 - offset(df):.2f}\n"
-            f"RSI {r.rsi:.0f} · BUY {b}/5 · SELL {sell}/5")
+            f"RSI {r.rsi:.0f} · BUY {b}/5 · SELL {sell}/5\n"
+            f"Таймфреймы M1–H4: BUY {ab}/6 · SELL {asell}/6")
 
 def why_text(df):
     i = len(df) - 2; r = df.iloc[i]; b, sell = scores(df, i)
@@ -251,16 +287,17 @@ def why_text(df):
              f"Цена ≈ {r.close - offset(df):.2f} · сессия: {r.session or 'новостная пауза'}",
              f"Тренд M15: {'вверх' if r.m15 > r.ema50 else 'вниз'} · ADX {r.adx:.0f} (нужно 25, импульс 20)",
              f"RSI {r.rsi:.0f} · BUY {b}/5 · SELL {sell}/5"]
+    ab, _ = alignment(df, i, "BUY"); asell, _ = alignment(df, i, "SELL")
+    lines.append(f"Таймфреймы M1–H4: BUY {ab}/6 · SELL {asell}/6 (нужно 5/6)")
     sc = score_signal(df, i)
     if not r.session:
         lines.append("Причина: новостная пауза.")
     elif sc:
-        lines.append(f"Score-сигнал {sc} по M15+H1 есть (от 4/5), он не ждёт ADX. "
-                     f"Основной трендовый вход ждёт ADX 25, сейчас {r.adx:.0f}.")
+        lines.append(f"Score-сигнал {sc} по M15+H1 есть (от 4/5). Снайпер ждёт 5/6 таймфреймов и ADX от 18.")
     elif r.adx < 20:
         lines.append("Причина: тренд слишком слабый, рынок во флэте. Ждём усиления.")
     elif r.adx < 25:
-        lines.append("Причина: тренд есть, но не сильный. Основной сигнал ждёт ADX 25, возможен импульс с объёмом или score от 4/5.")
+        lines.append("Причина: тренд есть, но не сильный. Основной сигнал ждёт ADX 25.")
     else:
         lines.append("Тренд сильный, ждём откат к EMA20 и подтверждающую свечу.")
     return "\n".join(lines)
@@ -274,7 +311,7 @@ def photo(chat, path, cap):
                       files={"photo": f}, timeout=60)
 def subs(): return set(json.loads(SUBS.read_text())) if SUBS.exists() else set()
 
-def check(chat, only=None):
+def check(chat):
     df = fetch(); i = len(df) - 2
     age = (pd.Timestamp.now(tz="UTC") - df.ts.iloc[i]).total_seconds() / 60
     if age > 20:
@@ -282,8 +319,7 @@ def check(chat, only=None):
         send(chat, f"Сейчас чистого сигнала нет (данные не свежие).\nBUY {b}/5 · SELL {s}/5"); return
     side, strat = pick(df, i)
     if not side:
-        b, s = scores(df, i)
-        send(chat, f"Сейчас чистого сигнала нет.\nBUY {b}/5 · SELL {s}/5"); return
+        send(chat, why_text(df)); return
     entry = float(df.close.iloc[i])
     try: photo(chat, card(df, i, side, entry, strat), caption(df, i, side, entry, strat))
     except Exception: send(chat, caption(df, i, side, entry, strat))
@@ -462,7 +498,7 @@ def handle(chat, text):
     s = subs()
     if text == "/start":
         s.add(chat); SUBS.write_text(json.dumps(sorted(s)))
-        send(chat, "🔔 Автосигналы по золоту включены.\nПн–пт 24/5.")
+        send(chat, "🎯 СНАЙПЕР VIP включён.\nАнализ M1+M5+M15+M30+H1+H4 и новости. Пн–пт 24/5.")
     elif text == "/stop":
         s.discard(chat); SUBS.write_text(json.dumps(sorted(s))); send(chat, "Выключено.")
     elif text in ("/signal", "📊 СИГНАЛ"): check(chat)
@@ -471,8 +507,10 @@ def handle(chat, text):
         df = fetch(); send(chat, f"💰 Bybit XAUUSD.s ≈ {df.close.iloc[-1]-offset(df):.2f}")
     elif text in ("/status", "📡 СТАТУС"):
         df = fetch(); r = df.iloc[-1]; b, sell = scores(df, len(df)-1)
+        ab, _ = alignment(df, len(df)-2, "BUY"); asell, _ = alignment(df, len(df)-2, "SELL")
         send(chat, f"📡 Тренд M15: {'вверх' if r.m15>r.ema50 else 'вниз'} (ADX {r.adx:.0f})\n"
                    f"RSI {r.rsi:.0f} · BUY {b}/5 · SELL {sell}/5\n"
+                   f"Таймфреймы M1–H4: BUY {ab}/6 · SELL {asell}/6\n"
                    f"Сессия: {r.session or 'новостная пауза'}")
     elif text in ("/news", "📰 НОВОСТИ"): send(chat, news_text())
     elif text in ("/trend", "🔄 ТРЕНД"): send(chat, trend_text(fetch()))
