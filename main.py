@@ -1,421 +1,508 @@
 #!/usr/bin/env python3
-# GOLD AI PRO 19.0 — Telegram gold reference bot
-# Python 3.11 | requirements: requests, pandas, numpy, Pillow
-# IMPORTANT:
-# Bybit XAUUSDT is a reference market, NOT the exact Bybit TradFi XAUUSD.s CFD.
-# If Bybit API returns 403, the bot reports WAIT / data unavailable. It never invents prices.
-# Signals are educational/advisory only; they are not guaranteed profitable.
-
-import os
-import time
-import json
-import logging
-import threading
-import xml.etree.ElementTree as ET
+import json, os, threading, time
 from pathlib import Path
-from datetime import datetime
-from zoneinfo import ZoneInfo
+import numpy as np, pandas as pd, requests
 
-import requests
-import pandas as pd
-import numpy as np
-from PIL import Image, ImageDraw, ImageFont
-
-# ---------------- CONFIG ----------------
-TOKEN = (os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
-         or os.getenv("TELEGRAM_TOKEN") or "").strip()
-SYMBOL = os.getenv("BYBIT_SYMBOL", "XAUUSDT").upper()
-CATEGORY = os.getenv("BYBIT_CATEGORY", "linear")
-SCAN_SECONDS = max(30, int(os.getenv("SCAN_SECONDS", "60")))
-COOLDOWN_MIN = max(15, int(os.getenv("COOLDOWN_MIN", "45")))
-MAX_DAILY_SIGNALS = max(1, int(os.getenv("MAX_DAILY_SIGNALS", "5")))
-MIN_ADX = float(os.getenv("MIN_ADX", "18"))
-MAX_SIGNAL_AGE_MIN = 12
-TZ = ZoneInfo("Asia/Jerusalem")
-BASES = ["https://api.bybit.com", "https://api.bytick.com"]
+TOKEN = (os.environ.get("BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN")
+         or os.environ.get("TELEGRAM_TOKEN") or "")
 API = f"https://api.telegram.org/bot{TOKEN}"
-ROOT = Path(__file__).resolve().parent
-ASSETS = ROOT / "assets"
-SUBS_FILE = ROOT / "subs.json"
-LOG_FILE = ROOT / "bot.log"
+LOT = 0.10
+SUBS = Path(__file__).with_name("subs.json")
+KEYS = {"keyboard": [[{"text": "📊 СИГНАЛ"}, {"text": "🚀 ИМПУЛЬС"}],
+                     [{"text": "💰 ЦЕНА"}, {"text": "📡 СТАТУС"}],
+                     [{"text": "📰 НОВОСТИ"}, {"text": "🔄 ТРЕНД"}],
+                     [{"text": "❓ ПОЧЕМУ НЕТ СИГНАЛА"}, {"text": "📈 СТАТИСТИКА"}]],
+        "resize_keyboard": True}
+BLACKOUT = [("2026-12-23 15:00", "2026-12-23 16:30"),
+            ("2026-12-24 15:00", "2026-12-24 16:15"),
+            ("2026-12-25 00:00", "2026-12-26 00:00"),
+            ("2027-01-08 15:00", "2027-01-08 16:30"),
+            ("2027-01-13 15:00", "2027-01-13 16:30"),
+            ("2027-01-14 15:00", "2027-01-14 16:15"),
+            ("2027-01-27 20:30", "2027-01-27 22:00"),
+            ("2027-01-28 15:00", "2027-01-28 16:30")]
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-S = requests.Session()
-S.headers.update({"User-Agent": "GOLD-AI-PRO-19/1.0", "Accept": "application/json"})
-LOCK = threading.Lock()
-SUBSCRIBERS = set()
-LAST_SIGNAL_KEY = None
-LAST_SIGNAL_TIME = 0
-SIGNALS_TODAY = 0
-TODAY = datetime.now(TZ).date()
-OPEN_TRADE = None
-JOURNAL = {"TP1": 0, "TP2": 0, "TP3": 0, "SL": 0, "BE": 0}
-LAST_ERROR = "Ещё не запрашивали рынок."
-LAST_PRICE = None
-LAST_PRICE_TIME = None
+def fetch():
+    url = "https://query1.finance.yahoo.com/v8/finance/chart/GC%3DF?interval=5m&range=10d"
+    r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30).json()
+    res = r["chart"]["result"][0]; q = res["indicators"]["quote"][0]
+    df = pd.DataFrame({"ts": pd.to_datetime(res["timestamp"], unit="s", utc=True),
+                       "open": q["open"], "high": q["high"], "low": q["low"],
+                       "close": q["close"], "volume": q["volume"]}).dropna().reset_index(drop=True)
+    ema = lambda s, n: s.ewm(span=n, adjust=False).mean()
+    df["ema20"] = ema(df.close, 20)
+    df["ema20_slope"] = df.ema20 - df.ema20.shift(3)
+    d = df.close.diff()
+    up = d.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
+    dn = (-d.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
+    df["rsi"] = 100 - 100 / (1 + up / dn.replace(0, np.nan))
+    tr = pd.concat([df.high-df.low, (df.high-df.close.shift()).abs(),
+                    (df.low-df.close.shift()).abs()], axis=1).max(axis=1)
+    df["atr"] = tr.ewm(alpha=1/14, adjust=False).mean()
+    m = df.set_index("ts").resample("15min").agg(
+        open=("open","first"), high=("high","max"), low=("low","min"),
+        close=("close","last")).dropna().reset_index()
+    m["ema50"] = ema(m.close, 50); m["slope"] = m.ema50 - m.ema50.shift(3)
+    upm, dnm = m.high.diff(), -m.low.diff()
+    plus = pd.Series(np.where((upm>dnm)&(upm>0), upm, 0.0), index=m.index)
+    minus = pd.Series(np.where((dnm>upm)&(dnm>0), dnm, 0.0), index=m.index)
+    trm = pd.concat([m.high-m.low, (m.high-m.close.shift()).abs(),
+                     (m.low-m.close.shift()).abs()], axis=1).max(axis=1)
+    a = trm.ewm(alpha=1/14, adjust=False).mean()
+    pdi = 100*plus.ewm(alpha=1/14, adjust=False).mean()/a
+    mdi = 100*minus.ewm(alpha=1/14, adjust=False).mean()/a
+    m["adx"] = (100*(pdi-mdi).abs()/(pdi+mdi).replace(0, np.nan)).ewm(alpha=1/14, adjust=False).mean()
+    m["from"] = m.ts + pd.Timedelta(minutes=15)
+    df = pd.merge_asof(df, m[["from","close","ema50","slope","adx"]].rename(
+        columns={"close":"m15"}), left_on="ts", right_on="from", direction="backward")
+    h = df.set_index("ts").resample("60min").agg(close=("close","last")).dropna().reset_index()
+    h["h1_ema50"] = ema(h.close, 50); h["from_h"] = h.ts + pd.Timedelta(minutes=60)
+    df = pd.merge_asof(df, h[["from_h","close","h1_ema50"]].rename(columns={"close":"h1"}),
+        left_on="ts", right_on="from_h", direction="backward", suffixes=("","_h"))
+    df["local"] = df.ts.dt.tz_convert("Asia/Jerusalem")
+    df["session"] = "24/5"
+    for a_, b_ in BLACKOUT:
+        df.loc[(df.local.dt.tz_localize(None) >= a_) &
+               (df.local.dt.tz_localize(None) < b_), "session"] = ""
+    df["range_hi"] = df.high.shift(1).rolling(12).max()
+    df["range_lo"] = df.low.shift(1).rolling(12).min()
+    df["vol_avg"] = df.volume.shift(1).rolling(20).mean()
+    return df
 
-KEYBOARD = {
-    "keyboard": [
-        [{"text": "📊 СИГНАЛ"}, {"text": "🚀 ИМПУЛЬС"}],
-        [{"text": "💰 ЦЕНА"}, {"text": "📡 СТАТУС"}],
-        [{"text": "📰 НОВОСТИ"}, {"text": "🔄 ТРЕНД"}],
-        [{"text": "❓ ПОЧЕМУ НЕТ СИГНАЛА"}, {"text": "📈 СТАТИСТИКА"}],
-    ],
-    "resize_keyboard": True
-}
-
-# ---------------- TELEGRAM ----------------
-def tg(method, **kwargs):
-    r = S.post(f"{API}/{method}", json=kwargs, timeout=40)
-    r.raise_for_status()
-    data = r.json()
-    if not data.get("ok"):
-        raise RuntimeError(data.get("description", "Telegram API error"))
-    return data["result"]
-
-def send(chat, text):
-    tg("sendMessage", chat_id=chat, text=text, reply_markup=KEYBOARD)
-
-def send_photo(chat, path, caption):
-    with open(path, "rb") as f:
-        r = S.post(f"{API}/sendPhoto", data={"chat_id": chat, "caption": caption},
-                   files={"photo": f}, timeout=60)
-    r.raise_for_status()
-    if not r.json().get("ok"):
-        raise RuntimeError(r.json().get("description", "sendPhoto failed"))
-
-def load_subs():
-    global SUBSCRIBERS
+def offset(df):
     try:
-        SUBSCRIBERS = set(int(x) for x in json.loads(SUBS_FILE.read_text()))
+        spot = float(requests.get("https://api.gold-api.com/price/XAU", timeout=10).json()["price"])
+        off = float(df.close.iloc[-1]) - spot
+        if -10 <= off <= 50:
+            Path("offset.json").write_text(json.dumps({"off": off})); return off
     except Exception:
-        SUBSCRIBERS = set()
+        pass
+    try:
+        return float(json.loads(Path("offset.json").read_text())["off"])
+    except Exception:
+        return 20.0
 
-def save_subs():
-    SUBS_FILE.write_text(json.dumps(sorted(SUBSCRIBERS)))
-
-def broadcast(text, photo_path=None, caption=None):
-    with LOCK:
-        chats = list(SUBSCRIBERS)
-    for chat in chats:
-        try:
-            if photo_path and Path(photo_path).exists():
-                send_photo(chat, photo_path, caption or text)
-            else:
-                send(chat, text)
-        except Exception:
-            logging.exception("Broadcast failed for chat %s", chat)
-
-# ---------------- BYBIT DATA ----------------
-def bybit_get(path, params):
-    errors = []
-    for base in BASES:
-        try:
-            r = S.get(base + path, params=params, timeout=15)
-            if r.status_code in (403, 451):
-                errors.append(f"{base} HTTP {r.status_code} (доступ заблокирован)")
-                continue
-            r.raise_for_status()
-            j = r.json()
-            if j.get("retCode") != 0:
-                errors.append(f"{base}: {j.get('retMsg', 'API error')}")
-                continue
-            return j["result"]
-        except Exception as e:
-            errors.append(f"{base}: {str(e)[:160]}")
-    raise RuntimeError("Bybit недоступен: " + " | ".join(errors))
-
-def fetch_raw(interval="5", limit=1000):
-    result = bybit_get("/v5/market/kline", {
-        "category": CATEGORY, "symbol": SYMBOL, "interval": interval, "limit": limit
-    })
-    rows = result.get("list", [])
-    if not rows:
-        raise RuntimeError("Bybit вернул пустые свечи.")
-    df = pd.DataFrame(rows, columns=["start","open","high","low","close","volume","turnover"])
-    for c in ["open","high","low","close","volume"]:
-        df[c] = pd.to_numeric(df[c], errors="coerce")
-    df["ts"] = pd.to_datetime(pd.to_numeric(df["start"]), unit="ms", utc=True)
-    return df[["ts","open","high","low","close","volume"]].dropna().sort_values("ts").drop_duplicates("ts").reset_index(drop=True)
-
-def ema(s, n):
-    return s.ewm(span=n, adjust=False).mean()
-
-def indicators(df):
-    x = df.copy()
-    x["ema20"] = ema(x.close, 20)
-    x["ema50"] = ema(x.close, 50)
-    x["ema200"] = ema(x.close, 200)
-    x["slope20"] = x.ema20 - x.ema20.shift(4)
-    delta = x.close.diff()
-    gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
-    loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
-    x["rsi"] = 100 - 100/(1 + gain/loss.replace(0, np.nan))
-    prev = x.close.shift()
-    tr = pd.concat([x.high-x.low, (x.high-prev).abs(), (x.low-prev).abs()], axis=1).max(axis=1)
-    x["atr"] = tr.ewm(alpha=1/14, adjust=False).mean()
-    up, down = x.high.diff(), -x.low.diff()
-    plus = pd.Series(np.where((up > down) & (up > 0), up, 0.0), index=x.index)
-    minus = pd.Series(np.where((down > up) & (down > 0), down, 0.0), index=x.index)
-    pdi = 100*plus.ewm(alpha=1/14, adjust=False).mean()/x.atr.replace(0, np.nan)
-    mdi = 100*minus.ewm(alpha=1/14, adjust=False).mean()/x.atr.replace(0, np.nan)
-    dx = 100*(pdi-mdi).abs()/(pdi+mdi).replace(0, np.nan)
-    x["adx"] = dx.ewm(alpha=1/14, adjust=False).mean()
-    x["range_hi"] = x.high.shift(1).rolling(20).max()
-    x["range_lo"] = x.low.shift(1).rolling(20).min()
-    x["vol_avg"] = x.volume.shift(1).rolling(20).mean()
-    x["closed_at"] = x.ts + pd.Timedelta(minutes=5)
-    x["local"] = x.ts.dt.tz_convert("Asia/Jerusalem")
-    return x
-
-def fetch_market():
-    m5 = indicators(fetch_raw("5", 1000))
-    m15 = indicators(fetch_raw("15", 300))
-    h1 = indicators(fetch_raw("60", 300))
-    cols = ["ts","close","ema50","ema200","slope20","rsi","adx","atr"]
-    m15 = m15[cols].copy()
-    h1 = h1[cols].copy()
-    m15["available_at"] = m15.ts + pd.Timedelta(minutes=15)
-    h1["available_at"] = h1.ts + pd.Timedelta(minutes=60)
-    m15 = m15.drop(columns="ts").add_prefix("m15_").rename(columns={"m15_available_at":"m15_available_at"})
-    h1 = h1.drop(columns="ts").add_prefix("h1_").rename(columns={"h1_available_at":"h1_available_at"})
-    x = pd.merge_asof(m5.sort_values("ts"), m15.sort_values("m15_available_at"),
-                      left_on="ts", right_on="m15_available_at", direction="backward")
-    x = pd.merge_asof(x.sort_values("ts"), h1.sort_values("h1_available_at"),
-                      left_on="ts", right_on="h1_available_at", direction="backward")
-    return x
-
-def age_minutes(df, i):
-    return (pd.Timestamp.now(tz="UTC") - df.closed_at.iloc[i]).total_seconds()/60
-
-def bias(r):
-    bull = r.h1_close > r.h1_ema50 > r.h1_ema200 and r.m15_close > r.m15_ema50
-    bear = r.h1_close < r.h1_ema50 < r.h1_ema200 and r.m15_close < r.m15_ema50
-    return "BUY" if bull else "SELL" if bear else "NEUTRAL"
-
-def scores(r):
-    buy = sum([r.h1_close > r.h1_ema50, r.h1_ema50 > r.h1_ema200,
-               r.m15_close > r.m15_ema50, r.close > r.ema20,
-               r.slope20 > 0, r.rsi > 50, r.close > r.open])
-    sell = sum([r.h1_close < r.h1_ema50, r.h1_ema50 < r.h1_ema200,
-                r.m15_close < r.m15_ema50, r.close < r.ema20,
-                r.slope20 < 0, r.rsi < 50, r.close < r.open])
-    return int(buy), int(sell)
-
-def detect(df, i, impulse=False):
+def trend_signal(df, i):
     r, p = df.iloc[i], df.iloc[i-1]
-    if age_minutes(df, i) > MAX_SIGNAL_AGE_MIN:
-        return None, "устаревшая свеча"
-    if pd.isna(r.h1_ema200) or pd.isna(r.m15_ema200) or pd.isna(r.atr) or r.atr <= 0:
-        return None, "недостаточно истории"
-    if r.adx < MIN_ADX or r.m15_adx < MIN_ADX:
-        return None, "слабый тренд / флэт"
-    direction = bias(r)
-    body = abs(r.close-r.open)
-    candle_range = max(r.high-r.low, 1e-9)
-    stretch = abs(r.close-r.ema20)/r.atr
-    if stretch > 1.5:
-        return None, "цена слишком далеко от EMA20"
-    buy_pull = p.low <= p.ema20 + .25*p.atr and p.close >= p.ema50-.25*p.atr
-    sell_pull = p.high >= p.ema20 - .25*p.atr and p.close <= p.ema50+.25*p.atr
-    buy_confirm = r.close > p.high and r.close > r.open and body >= .42*candle_range and 51 <= r.rsi <= 68
-    sell_confirm = r.close < p.low and r.close < r.open and body >= .42*candle_range and 32 <= r.rsi <= 49
-    buy = direction == "BUY" and buy_pull and buy_confirm
-    sell = direction == "SELL" and sell_pull and sell_confirm
-    if impulse:
-        buy = direction == "BUY" and r.close > r.range_hi and r.close > r.open and body >= .60*candle_range and r.rsi < 74 and r.volume >= 1.5*r.vol_avg and stretch <= 1.65
-        sell = direction == "SELL" and r.close < r.range_lo and r.close < r.open and body >= .60*candle_range and r.rsi > 26 and r.volume >= 1.5*r.vol_avg and stretch <= 1.65
-    if buy: return "BUY", "подтверждённый сетап"
-    if sell: return "SELL", "подтверждённый сетап"
-    return None, "нет подтверждённой комбинации условий"
+    if not r.session or pd.isna(r.ema50) or r.adx < 25: return None
+    body, rng = abs(r.close-r.open), max(r.high-r.low, 1e-9)
+    buy = (r.m15 > r.ema50 + r.atr and r.slope > 0 and p.low <= p.ema20 + .15*p.atr
+           and r.close > r.ema20 and r.close > p.high and 45 <= r.rsi <= 65
+           and r.rsi > p.rsi and r.close > r.open and body >= .5*rng)
+    sell = (r.m15 < r.ema50 - r.atr and r.slope < 0 and p.high >= p.ema20 - .15*p.atr
+            and r.close < r.ema20 and r.close < p.low and 35 <= r.rsi <= 55
+            and r.rsi < p.rsi and r.close < r.open and body >= .5*rng)
+    return "BUY" if buy else "SELL" if sell else None
 
-def trade_levels(r, p, side, entry):
-    sign = 1 if side == "BUY" else -1
-    atr = float(r.atr)
-    swing = min(float(p.low), float(r.low)) - .12*atr if sign == 1 else max(float(p.high), float(r.high)) + .12*atr
-    risk = min(max(abs(entry-swing), 1.05*atr), 2.1*atr)
-    sl = entry-sign*risk
-    return sl, entry+sign*risk, entry+sign*2*risk, entry+sign*3*risk
+def impulse_signal(df, i):
+    r = df.iloc[i]
+    if not r.session or pd.isna(r.range_hi) or not r.vol_avg or r.adx < 20: return None
+    if r.volume < 1.8 * r.vol_avg: return None
+    body, rng = abs(r.close-r.open), max(r.high-r.low, 1e-9)
+    buy = (r.m15 > r.ema50 and r.slope > 0 and r.close > r.range_hi
+           and r.close > r.open and body >= .6*rng and 55 < r.rsi < 75)
+    sell = (r.m15 < r.ema50 and r.slope < 0 and r.close < r.range_lo
+            and r.close < r.open and body >= .6*rng and 25 < r.rsi < 45)
+    return "BUY" if buy else "SELL" if sell else None
 
-# ---------------- SIGNAL CARD ----------------
-def make_card(df, i, side, entry, impulse=False):
-    # Optional user images: put BUY.jpg and SELL.jpg inside assets/.
-    # If no image is uploaded yet, the bot makes a simple card itself.
+def momentum_signal(df, i):
     r, p = df.iloc[i], df.iloc[i-1]
-    sl, tp1, tp2, tp3 = trade_levels(r, p, side, entry)
-    img_path = ASSETS / ("BUY.jpg" if side == "BUY" else "SELL.jpg")
-    W, H = 1000, 1450
-    if img_path.exists():
-        base = Image.open(img_path).convert("RGB")
-        base.thumbnail((W, 850))
-        img = Image.new("RGB", (W,H), (5,5,8))
-        img.paste(base, ((W-base.width)//2, 0))
+    if not r.session or pd.isna(r.ema50) or not r.vol_avg or r.adx < 18: return None
+    if r.volume < 1.5 * r.vol_avg: return None
+    body, rng = abs(r.close-r.open), max(r.high-r.low, 1e-9)
+    buy = (r.m15 > r.ema50 and r.slope > 0 and r.close > r.ema20 and r.ema20_slope > 0
+           and r.close > p.high and 50 < r.rsi < 70 and r.close > r.open and body >= .5*rng)
+    sell = (r.m15 < r.ema50 and r.slope < 0 and r.close < r.ema20 and r.ema20_slope < 0
+            and r.close < p.low and 30 < r.rsi < 50 and r.close < r.open and body >= .5*rng)
+    return "BUY" if buy else "SELL" if sell else None
+
+def score_signal(df, i):
+    r = df.iloc[i]
+    if not r.session or pd.isna(r.ema50) or pd.isna(r.h1_ema50): return None
+    b = sum([r.m15 > r.ema50, r.h1 > r.h1_ema50, r.close > r.ema20, r.rsi > 50, r.close > r.open])
+    sell = sum([r.m15 < r.ema50, r.h1 < r.h1_ema50, r.close < r.ema20, r.rsi < 50, r.close < r.open])
+    if sell >= 4 and sell > b: return "SELL"
+    if b >= 4 and b > sell: return "BUY"
+    return None
+
+def pick(df, i):
+    t, im, mo, sc = trend_signal(df, i), impulse_signal(df, i), momentum_signal(df, i), score_signal(df, i)
+    if len({x for x in (t, im, mo, sc) if x}) > 1: return None, None
+    return (t, "trend") if t else (im or mo, "impulse") if (im or mo) else (sc, "score") if sc else (None, None)
+
+def scores(df, i):
+    r = df.iloc[i]
+    b = sum([r.m15 > r.ema50, r.slope > 0, r.close > r.ema20, r.rsi > 50, r.close > r.open])
+    s = sum([r.m15 < r.ema50, r.slope < 0, r.close < r.ema20, r.rsi < 50, r.close < r.open])
+    return int(b), int(s)
+
+def levels(df, i, side, entry, strategy):
+    r, p = df.iloc[i], df.iloc[i-1]; s = 1 if side == "BUY" else -1
+    if strategy == "score": risk = 1.5 * r.atr
+    elif strategy == "impulse": risk = r.atr
     else:
-        img = Image.new("RGB", (W,H), (5,5,8))
-    d = ImageDraw.Draw(img)
-    try:
-        fbig = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 62)
-        fmid = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 48)
-        fsmall = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 28)
-    except Exception:
-        fbig = fmid = fsmall = ImageFont.load_default()
-    gold=(220,180,50); green=(80,240,140); red=(255,80,80); white=(245,245,245)
-    d.text((W//2, 890), ("⚡ ИМПУЛЬС " if impulse else "")+side+" XAUUSD", fill=green if side=="BUY" else red, font=fbig, anchor="mm")
-    d.text((W//2, 990), f"ВХОД {entry:.2f}", fill=gold, font=fmid, anchor="mm")
-    d.text((W//2, 1080), f"SL  {sl:.2f}", fill=red, font=fmid, anchor="mm")
-    d.text((W//2, 1170), f"TP1 {tp1:.2f}", fill=green, font=fmid, anchor="mm")
-    d.text((W//2, 1260), f"TP2 {tp2:.2f}", fill=green, font=fmid, anchor="mm")
-    d.text((W//2, 1350), f"TP3 {tp3:.2f}", fill=green, font=fmid, anchor="mm")
-    out = ROOT / "signal_card.jpg"
-    img.save(out, quality=92)
-    return out
+        swing = min(p.low, r.low) if s == 1 else max(p.high, r.high)
+        risk = min(max(abs(entry-swing), .8*r.atr), 1.6*r.atr)
+    return entry - s*risk, entry + s*2*risk, risk
 
-def signal_caption(df, i, side, entry, impulse=False):
-    r,p=df.iloc[i],df.iloc[i-1]
-    sl,tp1,tp2,tp3=trade_levels(r,p,side,entry)
-    return (f"{'⚡ ИМПУЛЬС ' if impulse else ''}{'🟢 BUY' if side=='BUY' else '🔴 SELL'} XAUUSD.s\n"
-            f"Источник: Bybit {SYMBOL} (референс, не точная CFD-котировка)\n"
-            f"Вход: {entry:.2f} · SL: {sl:.2f}\nTP1: {tp1:.2f} · TP2: {tp2:.2f} · TP3: {tp3:.2f}\n"
-            "⚠️ Сигнал не гарантирует прибыль. Проверь котировку и риск перед сделкой.")
+def card(df, i, side, entry, strategy):
+    from PIL import Image, ImageDraw, ImageFont
+    art_path = Path(__file__).with_name("assets") / ("IMG-20261221-WA3088.jpg" if side=="BUY" else "IMG-20261221-WA7728.jpg")
+    sl, tp, risk = levels(df, i, side, entry, strategy)
+    off, s = offset(df), 1 if side == "BUY" else -1
+    def font(size):
+        for n in ["/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf"]:
+            try: return ImageFont.truetype(n, size)
+            except Exception: pass
+        return ImageFont.load_default()
+    if art_path.exists():
+        a = Image.open(art_path).convert("RGB"); a.thumbnail((1080,1080))
+        img = Image.new("RGB",(1080,1750),(0,0,0)); img.paste(a,((1080-a.width)//2,0))
+        d = ImageDraw.Draw(img)
+        def c(y,t,size,fill):
+            d.text((540,y),t,font=font(size),fill=fill,anchor="mm",stroke_width=3,stroke_fill=(0,0,0))
+        lab = "ИМПУЛЬС " if strategy=="impulse" else ""
+        c(1160,f"{lab}{side} · ВХОД {entry-off:.2f}",78,(212,175,55))
+        c(1270,f"SL {sl-off:.2f}",72,(255,90,90))
+        c(1380,f"TP1 {entry-off+s*risk:.2f}",72,(120,255,170))
+        c(1490,f"TP2 {tp-off:.2f}",72,(120,255,170))
+        c(1600,f"TP3 {entry-off+s*3*risk:.2f}",72,(120,255,170))
+        path = Path(__file__).with_name("signal_card.png"); img.save(path); return path
+    r = df.iloc[i]
+    W, H = 1000, 1400
+    img = Image.new("RGB", (W, H), (5, 5, 8)); d = ImageDraw.Draw(img)
+    gold, cream = (212, 175, 55), (245, 230, 190)
+    accent = (46, 204, 113) if side == "BUY" else (255, 64, 64)
+    for inset, wdt in [(24, 6), (48, 2), (70, 1)]:
+        d.rectangle([inset, inset, W-inset, H-inset], outline=gold, width=wdt)
+    def center(y, text, size, fill):
+        d.text((W/2, y), text, font=font(size), fill=fill, anchor="mm")
+    b, sell = scores(df, i); cx = W//2
+    d.polygon([(cx-90,190),(cx-90,110),(cx-45,155),(cx,95),(cx+45,155),(cx+90,110),(cx+90,190)], fill=gold)
+    d.rectangle([cx-90,190,cx+90,208], fill=gold)
+    center(270, "СУХОЙ · XAUUSD", 58, gold)
+    center(370, ("ИМПУЛЬС · " if strategy == "impulse" else "") + side, 84, accent)
+    center(450, f"BUY {b}/5 · SELL {sell}/5 · {r.local:%H:%M}", 36, cream)
+    d.line([140, 520, W-140, 520], fill=gold, width=3)
+    rows = [(f"ВХОД: {entry-off:.2f}", cream), (f"SL: {sl-off:.2f}", (255,110,110)),
+            (f"TP1: {entry-off+s*risk:.2f}", (120,255,170)),
+            (f"TP2: {tp-off:.2f}", (120,255,170)),
+            (f"TP3: {entry-off+s*3*risk:.2f}", (120,255,170))]
+    y = 640
+    for text, col in rows:
+        center(y, text, 66, col); y += 105
+    center(y+20, f"ЛОТ {LOT:.2f} · РИСК ПО SL: {risk*LOT*100:.0f}", 40, cream)
+    center(H-90, "Цены под Bybit", 32, (150,150,150))
+    path = Path(__file__).with_name("signal_card.png"); img.save(path); return path
 
-def do_signal(chat, impulse=False):
-    try:
-        df=fetch_market(); i=len(df)-2
-        side,reason=detect(df,i,impulse)
-        if not side:
-            b,s=scores(df.iloc[i])
-            send(chat,f"🟡 WAIT — сигнала нет\nBUY {b}/7 · SELL {s}/7\nПричина: {reason}")
-            return
-        entry=float(df.close.iloc[i])
-        cap=signal_caption(df,i,side,entry,impulse)
+def caption(df, i, side, entry, strategy):
+    off = offset(df); sl, tp, risk = levels(df, i, side, entry, strategy)
+    lab = "⚡ ИМПУЛЬС " if strategy == "impulse" else ""
+    return (f"{'🟢' if side=='BUY' else '🔴'} {lab}{side} XAUUSD.s\n"
+            f"Вход: {entry-off:.2f} · SL: {sl-off:.2f} · TP2: {tp-off:.2f}")
+
+NEWS_FEEDS = ["https://www.forexlive.com/feed/news",
+    "https://feeds.marketwatch.com/marketwatch/topstories/",
+    "https://www.federalreserve.gov/feeds/press_all.xml"]
+NEWS_WORDS = ("gold", "fed", "federal reserve", "cpi", "inflation", "jobs report",
+              "nonfarm", "payroll", "interest rate", "powell", "dollar", "treasury",
+              "fomc", "gdp", "pce", "unemployment")
+
+def fetch_news(limit=8):
+    import xml.etree.ElementTree as ET
+    items = []
+    for url in NEWS_FEEDS:
         try:
-            pic=make_card(df,i,side,entry,impulse)
-            send_photo(chat,pic,cap)
-        except Exception:
-            send(chat,cap)
-    except Exception as e:
-        send(chat,"❌ Данные рынка недоступны. Сигнал не выдаю.\n"+str(e)[:700])
-
-def price_text():
-    result=bybit_get("/v5/market/tickers",{"category":CATEGORY,"symbol":SYMBOL})
-    row=result.get("list",[])
-    if not row: raise RuntimeError("Нет тикера.")
-    return f"💰 Bybit {SYMBOL}: {row[0].get('lastPrice','—')}\nЭто reference-котировка, XAUUSD.s CFD может отличаться."
-
-def status_text():
-    df=fetch_market(); i=len(df)-2; r=df.iloc[i]; b,s=scores(r)
-    return (f"📡 GOLD AI PRO 19.0\nИсточник: Bybit {SYMBOL} reference\nТренд H1/M15: {bias(r)}\n"
-            f"ADX M5/M15: {r.adx:.0f}/{r.m15_adx:.0f} · RSI: {r.rsi:.0f}\nBUY {b}/7 · SELL {s}/7\n"
-            f"Свеча: {age_minutes(df,i):.1f} мин назад\nАвтосканирование: каждые {SCAN_SECONDS} сек")
-
-def trend_text():
-    df=fetch_market(); r=df.iloc[-2]
-    strength="сильный" if r.adx>=25 else "средний" if r.adx>=MIN_ADX else "слабый / флэт"
-    return f"🔄 ТРЕНД: {bias(r)} · {strength}\nЦена {r.close:.2f} · EMA20 {r.ema20:.2f} · EMA50 M15 {r.m15_ema50:.2f}\nADX {r.adx:.0f}/{r.m15_adx:.0f} · RSI {r.rsi:.0f}"
-
-def why_text():
-    df=fetch_market(); i=len(df)-2; r=df.iloc[i]
-    side,reason=detect(df,i); b,s=scores(r)
-    return f"❓ ПОЧЕМУ НЕТ СИГНАЛА\nЦена {r.close:.2f} · свеча {age_minutes(df,i):.1f} мин\nТренд {bias(r)} · ADX {r.adx:.0f}/{r.m15_adx:.0f}\nRSI {r.rsi:.0f} · BUY {b}/7 · SELL {s}/7\nПричина: {reason}"
-
-def news_text():
-    feeds=["https://www.forexlive.com/feed/news","https://feeds.marketwatch.com/marketwatch/topstories/"]
-    words=("gold","fed","cpi","inflation","jobs","payroll","interest rate","powell","dollar","fomc","gdp","pce")
-    found=[]
-    for url in feeds:
-        try:
-            root=ET.fromstring(S.get(url,timeout=12).content)
+            r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+            root = ET.fromstring(r.content)
             for it in root.iter("item"):
-                title=(it.findtext("title") or "").strip()
-                if title and any(w in title.lower() for w in words):
-                    found.append(title)
+                title = (it.findtext("title") or "").strip(); low = title.lower()
+                junk = ("enforcement", "invites comment", "threshold", "former employee")
+                if title and not any(j in low for j in junk) and any(w in low for w in NEWS_WORDS):
+                    score = sum(w in low for w in ("gold", "cpi", "fomc", "powell",
+                                "nonfarm", "payroll", "interest rate", "inflation"))
+                    items.append((-score, title))
         except Exception:
             pass
-    found=list(dict.fromkeys(found))[:8]
-    return "📰 НОВОСТИ ПО ЗОЛОТУ\n"+("\n".join("• "+x for x in found) if found else "Новости сейчас получить не удалось.")
+    seen, out = set(), []
+    for _, t in sorted(items):
+        if t not in seen:
+            seen.add(t); out.append(t)
+    return out[:limit]
 
-# ---------------- HANDLERS / AUTO SCAN ----------------
-def handle(chat, text):
-    global SUBSCRIBERS
-    if text in ("/start","/help"):
-        SUBSCRIBERS.add(chat); save_subs()
-        send(chat,"🥇 GOLD AI PRO 19.0 запущен. Автосигналы включены.\nИсточник — Bybit XAUUSDT reference, CFD XAUUSD.s может отличаться.\nНажми кнопку СИГНАЛ.")
-    elif text=="/stop":
-        SUBSCRIBERS.discard(chat); save_subs(); send(chat,"Автосигналы выключены. Кнопки доступны.")
-    elif text in ("/signal","📊 СИГНАЛ"): do_signal(chat)
-    elif text in ("/impulse","🚀 ИМПУЛЬС"): do_signal(chat,True)
-    elif text in ("/price","💰 ЦЕНА"):
-        try: send(chat,price_text())
-        except Exception as e: send(chat,"❌ Цена недоступна.\n"+str(e)[:700])
-    elif text in ("/status","📡 СТАТУС"):
-        try: send(chat,status_text())
-        except Exception as e: send(chat,"❌ Статус недоступен: "+str(e)[:700])
-    elif text in ("/news","📰 НОВОСТИ"): send(chat,news_text())
-    elif text in ("/trend","🔄 ТРЕНД"):
-        try: send(chat,trend_text())
-        except Exception as e: send(chat,"❌ Тренд недоступен: "+str(e)[:700])
-    elif text in ("/why","❓ ПОЧЕМУ НЕТ СИГНАЛА"):
-        try: send(chat,why_text())
-        except Exception as e: send(chat,"❌ Анализ недоступен: "+str(e)[:700])
-    elif text in ("/stats","📈 СТАТИСТИКА"):
-        send(chat,"📈 СТАТИСТИКА\nВ этой версии журнал сделок ведётся только в памяти процесса.\nАвтосигналов сегодня: "+str(SIGNALS_TODAY))
+def news_text():
+    items = fetch_news()
+    if not items:
+        return "📰 Важных новостей по золоту и доллару сейчас нет."
+    return "📰 НОВОСТИ (золото / доллар / ФРС)\n" + "\n".join("• " + t for t in items)
+
+def trend_text(df):
+    r = df.iloc[-1]
+    side = "вверх 🟢" if r.m15 > r.ema50 else "вниз 🔴"
+    strength = "сильный" if r.adx >= 25 else "средний" if r.adx >= 20 else "слабый"
+    b, sell = scores(df, len(df) - 1)
+    return (f"🔄 ТРЕНД M15: {side}, {strength} (ADX {r.adx:.0f})\n"
+            f"Цена ≈ {r.close - offset(df):.2f} · EMA50 ≈ {r.ema50 - offset(df):.2f}\n"
+            f"RSI {r.rsi:.0f} · BUY {b}/5 · SELL {sell}/5")
+
+def why_text(df):
+    i = len(df) - 2; r = df.iloc[i]; b, sell = scores(df, i)
+    lines = ["❓ ПОЧЕМУ НЕТ СИГНАЛА",
+             f"Цена ≈ {r.close - offset(df):.2f} · сессия: {r.session or 'новостная пауза'}",
+             f"Тренд M15: {'вверх' if r.m15 > r.ema50 else 'вниз'} · ADX {r.adx:.0f} (нужно 25, импульс 20)",
+             f"RSI {r.rsi:.0f} · BUY {b}/5 · SELL {sell}/5"]
+    sc = score_signal(df, i)
+    if not r.session:
+        lines.append("Причина: новостная пауза.")
+    elif sc:
+        lines.append(f"Score-сигнал {sc} по M15+H1 есть (от 4/5), он не ждёт ADX. "
+                     f"Основной трендовый вход ждёт ADX 25, сейчас {r.adx:.0f}.")
+    elif r.adx < 20:
+        lines.append("Причина: тренд слишком слабый, рынок во флэте. Ждём усиления.")
+    elif r.adx < 25:
+        lines.append("Причина: тренд есть, но не сильный. Основной сигнал ждёт ADX 25, возможен импульс с объёмом или score от 4/5.")
     else:
-        send(chat,"Кнопки: СИГНАЛ / ИМПУЛЬС / ЦЕНА / СТАТУС / НОВОСТИ / ТРЕНД / ПОЧЕМУ НЕТ СИГНАЛА / СТАТИСТИКА")
+        lines.append("Тренд сильный, ждём откат к EMA20 и подтверждающую свечу.")
+    return "\n".join(lines)
 
-def auto_loop():
-    global LAST_SIGNAL_KEY,LAST_SIGNAL_TIME,SIGNALS_TODAY,TODAY,LAST_ERROR,LAST_PRICE,LAST_PRICE_TIME
+def tg(method, **kw):
+    return requests.post(f"{API}/{method}", json=kw, timeout=35).json()
+def send(chat, text): tg("sendMessage", chat_id=chat, text=text, reply_markup=KEYS)
+def photo(chat, path, cap):
+    with open(path, "rb") as f:
+        requests.post(f"{API}/sendPhoto", data={"chat_id": chat, "caption": cap},
+                      files={"photo": f}, timeout=60)
+def subs(): return set(json.loads(SUBS.read_text())) if SUBS.exists() else set()
+
+def check(chat, only=None):
+    df = fetch(); i = len(df) - 2
+    age = (pd.Timestamp.now(tz="UTC") - df.ts.iloc[i]).total_seconds() / 60
+    if age > 20:
+        b, s = scores(df, i)
+        send(chat, f"Сейчас чистого сигнала нет (данные не свежие).\nBUY {b}/5 · SELL {s}/5"); return
+    side, strat = pick(df, i)
+    if not side:
+        b, s = scores(df, i)
+        send(chat, f"Сейчас чистого сигнала нет.\nBUY {b}/5 · SELL {s}/5"); return
+    entry = float(df.close.iloc[i])
+    try: photo(chat, card(df, i, side, entry, strat), caption(df, i, side, entry, strat))
+    except Exception: send(chat, caption(df, i, side, entry, strat))
+
+OPEN = {}
+JOURNAL = []
+LOSS = {"streak": 0, "day": None}
+STATE = Path(__file__).with_name("open_state.json")
+def save_state():
+    try: STATE.write_text(json.dumps({"open": OPEN, "journal": JOURNAL, "loss": LOSS}))
+    except Exception: pass
+def load_state():
+    try:
+        s = json.loads(STATE.read_text())
+        OPEN.update(s.get("open") or {}); JOURNAL.extend(s.get("journal") or [])
+        LOSS.update(s.get("loss") or {})
+    except Exception: pass
+def restore_open(df):
+    cand, last_ts = None, None
+    for i in range(max(2, len(df) - 300), len(df) - 1):
+        side, strat = pick(df, i)
+        if side and (last_ts is None or (df.ts.iloc[i] - last_ts).total_seconds() >= 1800):
+            cand, last_ts = (i, side, strat), df.ts.iloc[i]
+    if not cand: return
+    i, side, strat = cand
+    if (pd.Timestamp.now(tz="UTC") - df.ts.iloc[i]).total_seconds() > 6 * 3600: return
+    entry = float(df.close.iloc[i]); sgn = 1 if side == "BUY" else -1
+    sl, tp, risk = levels(df, i, side, entry, strat)
+    trade = {"side": side, "entry": entry, "sl": sl, "tp1": entry + sgn * risk,
+             "tp2": tp, "tp3": entry + sgn * 3 * risk, "hit": [],
+             "off": offset(df), "since": str(df.ts.iloc[i])}
+    for j in range(i + 1, len(df) - 1):
+        r = df.iloc[j]
+        if (sgn == 1 and r.low <= trade["sl"]) or (sgn == -1 and r.high >= trade["sl"]):
+            return
+        for name in ("tp1", "tp2", "tp3"):
+            if name not in trade["hit"] and ((sgn == 1 and r.high >= trade[name])
+                                             or (sgn == -1 and r.low <= trade[name])):
+                trade["hit"].append(name)
+                if name == "tp1": trade["be"] = True; trade["sl"] = entry
+                if name == "tp3": return
+    OPEN.update(trade); save_state()
+    print("Restored open trade:", side, entry, "hit:", trade["hit"])
+
+def tp_card(title, side, price, entry):
+    from PIL import Image, ImageDraw, ImageFont
+    assets = Path(__file__).with_name("assets")
+    if "БЕЗУБЫТОК" in title: src = assets / "breakeven.jpg"
+    elif "СТОП" in title: src = assets / "IMG-20261221-WA6115.jpg"
+    elif "ТРЕТИЙ" in title: src = assets / "IMG-20261221-WA2169.jpg"
+    elif "ВТОРОЙ" in title: src = assets / "IMG-20261221-WA7383.jpg"
+    else: src = assets / "IMG-20261221-WA3370.jpg"
+    img = Image.new("RGB",(1080,1600),(0,0,0))
+    if src.exists():
+        a = Image.open(src).convert("RGB")
+        if a.size == (1080, 1600): a = a.crop((0, 0, 1080, 1080))
+        a.thumbnail((1080,1080))
+        img.paste(a,((1080-a.width)//2,0))
+    d = ImageDraw.Draw(img)
+    def font(size):
+        for n in ["/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf"]:
+            try: return ImageFont.truetype(n,size)
+            except Exception: pass
+        return ImageFont.load_default()
+    def center(y,text,size,fill):
+        d.text((540,y),text,font=font(size),fill=fill,anchor="mm",stroke_width=3,stroke_fill=(0,0,0))
+    words = title.split()
+    if len(words) >= 3:
+        center(1180," ".join(words[:2]),92,(212,175,55)); center(1295," ".join(words[2:]),92,(212,175,55))
+    else:
+        center(1230,title,110,(255,80,80))
+    center(1430,f"{side} · {price:.2f}",84,(212,175,55))
+    center(1530,f"Вход был: {entry:.2f}",48,(245,230,190))
+    path = Path(__file__).with_name("tp_card.png"); img.save(path); return path
+
+def check_tp(chats):
+    if not OPEN: return
+    df = fetch(); sgn = 1 if OPEN["side"]=="BUY" else -1
+    titles = {"tp1":"ПЕРВЫЙ ТЕЙК ДОСТИГНУТ","tp2":"ВТОРОЙ ТЕЙК ДОСТИГНУТ","tp3":"ТРЕТИЙ ТЕЙК ДОСТИГНУТ"}
+    since = OPEN.get("since")
+    bars = df[df.ts > since].iloc[:-1] if since else df.iloc[-13:-1]
+    events, done = [], False
+    for _, r in bars.iterrows():
+        if done: break
+        for name in ("tp1","tp2","tp3"):
+            if name not in OPEN["hit"] and ((sgn==1 and r.high>=OPEN[name]) or (sgn==-1 and r.low<=OPEN[name])):
+                OPEN["hit"].append(name); JOURNAL.append(name.upper()); LOSS["streak"] = 0
+                title = titles[name]
+                if name == "tp1" and not OPEN.get("be"):
+                    OPEN["be"] = True; OPEN["sl"] = OPEN["entry"]
+                    title = "ПЕРВЫЙ ТЕЙК · СТОП В БЕЗУБЫТОК"
+                events.append((title, OPEN[name])); done = name == "tp3"
+        if not done and ((sgn==1 and r.low<=OPEN["sl"]) or (sgn==-1 and r.high>=OPEN["sl"])):
+            events.append(("СТОП-ЛОСС", OPEN["sl"])); done = True
+            JOURNAL.append("BE" if OPEN.get("be") else "SL")
+            LOSS["streak"] = 0 if OPEN.get("be") else LOSS["streak"] + 1
+            LOSS["day"] = str(pd.Timestamp.now(tz="Asia/Jerusalem").date())
+    if not events: return
+    off = OPEN.get("off", 20.0)
+    for title, price in events:
+        cap = f"{title} · {OPEN['side']} XAUUSD.s · цена {price-off:.2f}"
+        try: pic = tp_card(title, OPEN["side"], price-off, OPEN["entry"]-off)
+        except Exception: pic = None
+        for chat in chats:
+            photo(chat, pic, cap) if pic else send(chat, cap)
+    if done: OPEN.clear()
+    save_state()
+
+def auto():
+    load_state()
+    if not OPEN:
+        try: restore_open(fetch())
+        except Exception as e: print("restore error:", e)
+    sent, day, count, last = set(), None, 0, None
+    last_trend, seen_news = None, set()
     while True:
         try:
-            now=datetime.now(TZ)
-            if now.date()!=TODAY:
-                TODAY=now.date(); SIGNALS_TODAY=0
-            df=fetch_market(); i=len(df)-2
-            r=df.iloc[i]; LAST_PRICE=float(r.close); LAST_PRICE_TIME=now
-            side,reason=detect(df,i)
-            key=f"{r.ts}_{side}"
-            if side and key!=LAST_SIGNAL_KEY and SIGNALS_TODAY<MAX_DAILY_SIGNALS and (time.time()-LAST_SIGNAL_TIME)>=COOLDOWN_MIN*60:
-                entry=float(r.close); cap=signal_caption(df,i,side,entry)
-                try: pic=make_card(df,i,side,entry); broadcast(cap,pic,cap)
-                except Exception: broadcast(cap)
-                LAST_SIGNAL_KEY=key; LAST_SIGNAL_TIME=time.time(); SIGNALS_TODAY+=1
-            LAST_ERROR="OK — рынок проверен, новых условий может не быть."
-        except Exception as e:
-            LAST_ERROR=str(e)
-            logging.exception("Automatic market scan failed")
-        time.sleep(SCAN_SECONDS)
+            now = pd.Timestamp.now(tz="Asia/Jerusalem")
+            if day != now.date(): day, count, last = now.date(), 0, None
+            if now.weekday() < 5 and now.minute % 5 == 4 and OPEN:
+                chats_tp = subs()
+                ce = os.environ.get("TELEGRAM_CHAT_ID") or os.environ.get("CHAT_ID")
+                if ce: chats_tp.add(int(ce))
+                check_tp(chats_tp)
+            if now.weekday() < 5 and now.minute % 5 == 2:
+                dfm = fetch(); rm = dfm.iloc[-2]
+                trend_now = "BUY" if rm.m15 > rm.ema50 + .25*rm.atr else "SELL" if rm.m15 < rm.ema50 - .25*rm.atr else last_trend
+                chats = subs()
+                chat_env = os.environ.get("TELEGRAM_CHAT_ID") or os.environ.get("CHAT_ID")
+                if chat_env: chats.add(int(chat_env))
+                if last_trend and trend_now != last_trend and rm.adx >= 20:
+                    for chat in chats:
+                        send(chat, f"🔄 СМЕНА ТРЕНДА M15: теперь {trend_now} (ADX {rm.adx:.0f})\n" + trend_text(dfm))
+                last_trend = trend_now
+                fresh = [t for t in fetch_news(20) if t not in seen_news]
+                if seen_news:
+                    for title in fresh:
+                        for chat in chats: send(chat, "📰 " + title)
+                seen_news.update(fresh)
+            if now.weekday() < 5 and now.minute % 5 == 3:
+                dfp = fetch(); ip = len(dfp) - 2; rp = dfp.iloc[ip]
+                bp, sp = scores(dfp, ip); keyp = f"pre_{now:%Y-%m-%d_%H}"
+                if rp.adx >= 20 and max(bp, sp) >= 4 and keyp not in sent:
+                    sent.add(keyp); chats = subs()
+                    chat_env = os.environ.get("TELEGRAM_CHAT_ID") or os.environ.get("CHAT_ID")
+                    if chat_env: chats.add(int(chat_env))
+                    for chat in chats:
+                        send(chat, "👀 ПОЧТИ СИГНАЛ: тренд усиливается, ждём подтверждение.\n" + why_text(dfp))
+            if now.weekday() < 5 and now.minute % 5 == 1:
+                df = fetch(); i = len(df)-2
+                age = (pd.Timestamp.now(tz="UTC") - df.ts.iloc[i]).total_seconds()/60
+                side, strat = pick(df, i); key = f"{df.ts.iloc[i]}_{side}_{strat}"
+                gap_ok = last is None or (now - last).total_seconds() >= 1800
+                loss_stop = LOSS["streak"] >= 3 and LOSS["day"] == str(now.date())
+                if side and age <= 20 and key not in sent and count < 20 and gap_ok and not loss_stop:
+                    sent.add(key); count += 1; last = now
+                    entry = float(df.close.iloc[i])
+                    sl_, tp_, risk_ = levels(df, i, side, entry, strat)
+                    sgn_ = 1 if side=="BUY" else -1
+                    OPEN.update({"side":side,"entry":entry,"sl":sl_,
+                                 "tp1":entry+sgn_*risk_,"tp2":tp_,
+                                 "tp3":entry+sgn_*3*risk_,"hit":[],"off":offset(df),
+                                 "since":str(df.ts.iloc[i])}); save_state()
+                    cap = caption(df, i, side, entry, strat)
+                    try: pic = card(df, i, side, entry, strat)
+                    except Exception: pic = None
+                    chats = subs()
+                    chat_env = os.environ.get("TELEGRAM_CHAT_ID") or os.environ.get("CHAT_ID")
+                    if chat_env: chats.add(int(chat_env))
+                    for chat in chats:
+                        photo(chat, pic, cap) if pic else send(chat, cap)
+        except Exception as e: print("auto error:", e)
+        time.sleep(30)
 
-def health_server():
-    from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+def handle(chat, text):
+    s = subs()
+    if text == "/start":
+        s.add(chat); SUBS.write_text(json.dumps(sorted(s)))
+        send(chat, "🔔 Автосигналы по золоту включены.\nПн–пт 24/5.")
+    elif text == "/stop":
+        s.discard(chat); SUBS.write_text(json.dumps(sorted(s))); send(chat, "Выключено.")
+    elif text in ("/signal", "📊 СИГНАЛ"): check(chat)
+    elif text in ("/impulse", "🚀 ИМПУЛЬС"): check(chat)
+    elif text in ("/price", "💰 ЦЕНА"):
+        df = fetch(); send(chat, f"💰 Bybit XAUUSD.s ≈ {df.close.iloc[-1]-offset(df):.2f}")
+    elif text in ("/status", "📡 СТАТУС"):
+        df = fetch(); r = df.iloc[-1]; b, sell = scores(df, len(df)-1)
+        send(chat, f"📡 Тренд M15: {'вверх' if r.m15>r.ema50 else 'вниз'} (ADX {r.adx:.0f})\n"
+                   f"RSI {r.rsi:.0f} · BUY {b}/5 · SELL {sell}/5\n"
+                   f"Сессия: {r.session or 'новостная пауза'}")
+    elif text in ("/news", "📰 НОВОСТИ"): send(chat, news_text())
+    elif text in ("/trend", "🔄 ТРЕНД"): send(chat, trend_text(fetch()))
+    elif text in ("/why", "❓ ПОЧЕМУ НЕТ СИГНАЛА"): send(chat, why_text(fetch()))
+    elif text in ("/stats", "📈 СТАТИСТИКА"):
+        from collections import Counter
+        c = Counter(JOURNAL)
+        send(chat, f"📈 СТАТИСТИКА С ЗАПУСКА\nTP1: {c['TP1']} · TP2: {c['TP2']} · TP3: {c['TP3']}\n"
+                   f"Стопов: {c['SL']} · Безубыток: {c['BE']}\n"
+                   f"Серия убытков: {LOSS['streak']}")
+    else: send(chat, "Команды: /signal /impulse /price /status /news /trend /why /stats /stop")
+
+def health():
+    from http.server import BaseHTTPRequestHandler, HTTPServer
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200); self.end_headers()
-            self.wfile.write(b"GOLD AI PRO 19.0 is alive")
-        def log_message(self,*args): pass
-    ThreadingHTTPServer(("0.0.0.0",int(os.getenv("PORT","10000"))),H).serve_forever()
+            self.send_response(200); self.end_headers(); self.wfile.write(b"OK")
+        def log_message(self, *a): pass
+    HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), H).serve_forever()
 
-def main():
-    if not TOKEN:
-        raise SystemExit("Render Environment: добавь BOT_TOKEN = токен Telegram-бота")
-    load_subs()
-    threading.Thread(target=health_server,daemon=True).start()
-    threading.Thread(target=auto_loop,daemon=True).start()
-    logging.info("GOLD AI PRO 19.0 started; Bybit %s reference",SYMBOL)
-    offset=None
+if __name__ == "__main__":
+    if not TOKEN: raise SystemExit("Set BOT_TOKEN in Render Environment.")
+    threading.Thread(target=health, daemon=True).start()
+    threading.Thread(target=auto, daemon=True).start()
+    print("Bot started"); off = None
     while True:
         try:
-            data=S.get(f"{API}/getUpdates",params={"timeout":25,"offset":offset},timeout=35).json()
-            if not data.get("ok"):
-                logging.warning("Telegram getUpdates: %s",data.get("description"))
-                time.sleep(4); continue
-            for update in data.get("result",[]):
-                offset=update["update_id"]+1
-                msg=update.get("message") or update.get("edited_message") or {}
-                if msg.get("chat") and msg.get("text"):
-                    try: handle(int(msg["chat"]["id"]),msg["text"].strip())
-                    except Exception: logging.exception("Telegram command failed")
-        except Exception:
-            logging.exception("Telegram polling error")
-            time.sleep(5)
-
-if __name__=="__main__":
-    main()
+            r = requests.get(f"{API}/getUpdates", params={"timeout": 30, "offset": off}, timeout=40)
+            for u in r.json().get("result", []):
+                off = u["update_id"] + 1; m = u.get("message") or {}
+                if m.get("chat") and m.get("text"): handle(m["chat"]["id"], m["text"].strip())
+        except Exception as e:
+            print("polling error:", e); time.sleep(5)
