@@ -130,6 +130,16 @@ def score_signal(df, i):
     if b >= 4 and b > sell: return "BUY"
     return None
 
+def reversal_impulse(df, i):
+    r = df.iloc[i]
+    if not r.session or pd.isna(r.range_hi) or not r.vol_avg: return None
+    if r.volume < 1.2 * r.vol_avg: return None
+    body, rng = abs(r.close-r.open), max(r.high-r.low, 1e-9)
+    if body < .4*rng or rng < r.atr: return None
+    if r.close > r.range_hi and r.close > r.open and r.rsi < 78: return "BUY"
+    if r.close < r.range_lo and r.close < r.open and r.rsi > 22: return "SELL"
+    return None
+
 M1_CACHE = {"t": 0, "side": None}
 def m1_side():
     if time.time() - M1_CACHE["t"] < 240: return M1_CACHE["side"]
@@ -155,11 +165,14 @@ def alignment(df, i, side):
     return sum(checks), checks
 
 def pick(df, i):
-    t, im, mo, sc = trend_signal(df, i), impulse_signal(df, i), momentum_signal(df, i), score_signal(df, i)
+    t = trend_signal(df, i)
+    im = impulse_signal(df, i) or reversal_impulse(df, i)
+    mo, sc = momentum_signal(df, i), score_signal(df, i)
     if len({x for x in (t, im, mo, sc) if x}) > 1: return None, None
     side, strat = ((t, "trend") if t else (im or mo, "impulse") if (im or mo)
                    else (sc, "score") if sc else (None, None))
     if not side: return None, None
+    if strat == "impulse": return side, strat
     n, checks = alignment(df, i, side)
     if n < 5 or not (checks[2] and checks[4] and checks[5]): return None, None
     if strat == "score" and df.iloc[i].adx < 18: return None, None
@@ -288,14 +301,14 @@ def why_text(df):
              f"Тренд M15: {'вверх' if r.m15 > r.ema50 else 'вниз'} · ADX {r.adx:.0f} (нужно 25, импульс 20)",
              f"RSI {r.rsi:.0f} · BUY {b}/5 · SELL {sell}/5"]
     ab, _ = alignment(df, i, "BUY"); asell, _ = alignment(df, i, "SELL")
-    lines.append(f"Таймфреймы M1–H4: BUY {ab}/6 · SELL {asell}/6 (нужно 5/6)")
+    lines.append(f"Таймфреймы M1–H4: BUY {ab}/6 · SELL {asell}/6 (Снайпер нужно 5/6, импульс отдельно)")
     sc = score_signal(df, i)
     if not r.session:
         lines.append("Причина: новостная пауза.")
     elif sc:
-        lines.append(f"Score-сигнал {sc} по M15+H1 есть (от 4/5). Снайпер ждёт 5/6 таймфреймов и ADX от 18.")
+        lines.append(f"Score-сигнал {sc} есть. Снайпер ждёт 5/6 таймфреймов, импульс идёт отдельно.")
     elif r.adx < 20:
-        lines.append("Причина: тренд слишком слабый, рынок во флэте. Ждём усиления.")
+        lines.append("Причина: тренд слабый. Ждём импульс с объёмом или усиление тренда.")
     elif r.adx < 25:
         lines.append("Причина: тренд есть, но не сильный. Основной сигнал ждёт ADX 25.")
     else:
@@ -498,7 +511,7 @@ def handle(chat, text):
     s = subs()
     if text == "/start":
         s.add(chat); SUBS.write_text(json.dumps(sorted(s)))
-        send(chat, "🎯 СНАЙПЕР VIP включён.\nАнализ M1+M5+M15+M30+H1+H4 и новости. Пн–пт 24/5.")
+        send(chat, "🎯 СНАЙПЕР VIP + отдельный ИМПУЛЬС включены.\nАнализ M1+M5+M15+M30+H1+H4 и новости. Пн–пт 24/5.")
     elif text == "/stop":
         s.discard(chat); SUBS.write_text(json.dumps(sorted(s))); send(chat, "Выключено.")
     elif text in ("/signal", "📊 СИГНАЛ"): check(chat)
