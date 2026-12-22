@@ -90,7 +90,7 @@ def offset(df):
 
 def trend_signal(df, i):
     r, p = df.iloc[i], df.iloc[i-1]
-    if not r.session or pd.isna(r.ema50) or r.adx < 25: return None
+    if not r.session or pd.isna(r.ema50) or r.adx < 28: return None
     body, rng = abs(r.close-r.open), max(r.high-r.low, 1e-9)
     buy = (r.m15 > r.ema50 + r.atr and r.slope > 0 and p.low <= p.ema20 + .15*p.atr
            and r.close > r.ema20 and r.close > p.high and 45 <= r.rsi <= 65
@@ -164,15 +164,15 @@ def pick(df, i):
     side, strat = ((t, "trend") if t else (im or mo, "impulse") if (im or mo) else (None, None))
     if not side: return None, None
     r = df.iloc[i]
-    if abs(r.close - r.ema20) > (1.8 if strat == "impulse" else 1.0) * r.atr:
+    if abs(r.close - r.ema20) > (2.34 if strat == "impulse" else 1.3) * r.atr:
         return None, None
     if strat == "impulse":
         sgn = 1 if side == "BUY" else -1
-        if not ((r.h1 - r.h1_ema50) * sgn > 0 or (r.h4 - r.h4_ema50) * sgn > 0):
+        if not ((r.h1 - r.h1_ema50) * sgn > 0 and (r.h4 - r.h4_ema50) * sgn > 0):
             return None, None
         return side, strat
     n, checks = alignment(df, i, side)
-    if n < 5 or not (checks[2] and checks[4] and checks[5]): return None, None
+    if not all(checks[1:]): return None, None
     return side, strat
 
 def scores(df, i):
@@ -223,7 +223,7 @@ def card(df, i, side, entry, strategy):
     b, sell = scores(df, i); cx = W//2
     d.polygon([(cx-90,190),(cx-90,110),(cx-45,155),(cx,95),(cx+45,155),(cx+90,110),(cx+90,190)], fill=gold)
     d.rectangle([cx-90,190,cx+90,208], fill=gold)
-    center(270, "GOLD AI PRO 24.0", 58, gold)
+    center(270, "GOLD AI PRO 25.0", 58, gold)
     center(370, ("ИМПУЛЬС · " if strategy == "impulse" else "") + side, 84, accent)
     center(450, f"BUY {b}/5 · SELL {sell}/5 · {r.local:%H:%M}", 36, cream)
     d.line([140, 520, W-140, 520], fill=gold, width=3)
@@ -236,15 +236,17 @@ def card(df, i, side, entry, strategy):
         center(y, text, 66, col); y += 105
     lot = LOT/2 if strategy == "impulse" else LOT
     center(y+20, f"ЛОТ {lot:.2f} · РИСК ПО SL: {risk*lot*100:.0f}", 40, cream)
-    center(H-90, "Цены под Bybit", 32, (150,150,150))
+    center(H-90, "Цены под Bybit · цель TP3", 32, (150,150,150))
     path = Path(__file__).with_name("signal_card.png"); img.save(path); return path
 
 def caption(df, i, side, entry, strategy):
     off = offset(df); sl, tp, risk = levels(df, i, side, entry, strategy)
     lab = "⚡ ИМПУЛЬС " if strategy == "impulse" else ""
     lot = LOT/2 if strategy == "impulse" else LOT
+    s = 1 if side == "BUY" else -1
     return (f"{'🟢' if side=='BUY' else '🔴'} {lab}{side} XAUUSD.s · лот {lot:.2f}\n"
-            f"Вход: {entry-off:.2f} · SL: {sl-off:.2f} · TP2: {tp-off:.2f}")
+            f"Вход: {entry-off:.2f} · SL: {sl-off:.2f} · Цель TP3: {entry-off+s*3*risk:.2f}\n"
+            f"TP1/TP2 не закрываем, держим до TP3 или стопа")
 
 NEWS_FEEDS = ["https://www.forexlive.com/feed/news",
     "https://feeds.marketwatch.com/marketwatch/topstories/",
@@ -284,7 +286,7 @@ def news_text():
 def trend_text(df):
     r = df.iloc[-1]
     side = "вверх 🟢" if r.m15 > r.ema50 else "вниз 🔴"
-    strength = "сильный" if r.adx >= 25 else "средний" if r.adx >= 20 else "слабый"
+    strength = "сильный" if r.adx >= 28 else "средний" if r.adx >= 20 else "слабый"
     b, sell = scores(df, len(df) - 1)
     ab, _ = alignment(df, len(df)-2, "BUY"); asell, _ = alignment(df, len(df)-2, "SELL")
     return (f"🔄 ТРЕНД M15: {side}, {strength} (ADX {r.adx:.0f})\n"
@@ -297,16 +299,16 @@ def why_text(df):
     now_price = float(df.close.iloc[-1]) - offset(df)
     lines = ["❓ ПОЧЕМУ НЕТ СИГНАЛА",
              f"Цена сейчас ≈ {now_price:.2f} · сессия: {r.session or 'новостная пауза'}",
-             f"Тренд M15: {'вверх' if r.m15 > r.ema50 else 'вниз'} · ADX {r.adx:.0f} (нужно 25, импульс 20)",
+             f"Тренд M15: {'вверх' if r.m15 > r.ema50 else 'вниз'} · ADX {r.adx:.0f} (нужно 28, импульс 20)",
              f"RSI {r.rsi:.0f} · BUY {b}/5 · SELL {sell}/5"]
     ab, _ = alignment(df, i, "BUY"); asell, _ = alignment(df, i, "SELL")
-    lines.append(f"Таймфреймы M1–H4: BUY {ab}/6 · SELL {asell}/6 (нужно 5/6, импульс отдельно)")
+    lines.append(f"Таймфреймы M1–H4: BUY {ab}/6 · SELL {asell}/6 (тренд: все M5–H4 в одну сторону)")
     if not r.session:
         lines.append("Причина: новостная пауза.")
     elif r.adx < 20:
         lines.append("Причина: тренд слабый. Ждём импульс с объёмом или усиление тренда.")
-    elif r.adx < 25:
-        lines.append("Причина: направление есть, но ADX ниже 25. Ждём силу тренда и откат к EMA20, возможен импульс с объёмом.")
+    elif r.adx < 28:
+        lines.append("Причина: направление есть, но ADX ниже 28. Ждём силу тренда и откат к EMA20, возможен импульс с объёмом.")
     else:
         lines.append("Тренд сильный, ждём откат к EMA20 и подтверждающую свечу.")
     return "\n".join(lines)
@@ -325,7 +327,7 @@ def check(chat):
     except Exception:
         send(chat, "⚠️ Ошибка данных API. Сигнала нет, ждём свежие данные."); return
     if OPEN:
-        send(chat, f"📌 Открыта сделка {OPEN['side']} от {OPEN['entry']-OPEN.get('off',0):.2f}. Ждём TP/SL, новый сигнал не даём."); return
+        send(chat, f"📌 Открыта сделка {OPEN['side']} от {OPEN['entry']-OPEN.get('off',0):.2f}. Ждём TP3/SL, новый сигнал не даём."); return
     i = len(df) - 2
     age = (pd.Timestamp.now(tz="UTC") - df.ts.iloc[i]).total_seconds() / 60
     if age > 20:
@@ -373,7 +375,6 @@ def restore_open(df):
             if name not in trade["hit"] and ((sgn == 1 and r.high >= trade[name])
                                              or (sgn == -1 and r.low <= trade[name])):
                 trade["hit"].append(name)
-                if name == "tp1": trade["be"] = True; trade["sl"] = entry
                 if name == "tp3": return
     OPEN.update(trade); save_state()
     print("Restored open trade:", side, entry, "hit:", trade["hit"])
@@ -381,8 +382,7 @@ def restore_open(df):
 def tp_card(title, side, price, entry):
     from PIL import Image, ImageDraw, ImageFont
     assets = Path(__file__).with_name("assets")
-    if "БЕЗУБЫТОК" in title: src = assets / "breakeven.jpg"
-    elif "СТОП" in title: src = assets / "IMG-20261221-WA6115.jpg"
+    if "СТОП" in title: src = assets / "IMG-20261221-WA6115.jpg"
     elif "ТРЕТИЙ" in title: src = assets / "IMG-20261221-WA2169.jpg"
     elif "ВТОРОЙ" in title: src = assets / "IMG-20261221-WA7383.jpg"
     else: src = assets / "IMG-20261221-WA3370.jpg"
@@ -422,15 +422,16 @@ def check_tp(chats):
             if name not in OPEN["hit"] and ((sgn==1 and r.high>=OPEN[name]) or (sgn==-1 and r.low<=OPEN[name])):
                 OPEN["hit"].append(name); JOURNAL.append(name.upper()); LOSS["streak"] = 0
                 title = titles[name]
-                if name == "tp1" and not OPEN.get("be"):
-                    OPEN["be"] = True; OPEN["sl"] = OPEN["entry"]
-                    title = "ПЕРВЫЙ ТЕЙК · СТОП В БЕЗУБЫТОК"
+                if name in ("tp1", "tp2"):
+                    title = titles[name] + " · ДЕРЖИМ ДО TP3"
                 events.append((title, OPEN[name])); done = name == "tp3"
         if not done and ((sgn==1 and r.low<=OPEN["sl"]) or (sgn==-1 and r.high>=OPEN["sl"])):
             events.append(("СТОП-ЛОСС", OPEN["sl"])); done = True
-            JOURNAL.append("BE" if OPEN.get("be") else "SL")
-            LOSS["streak"] = 0 if OPEN.get("be") else LOSS["streak"] + 1
+            JOURNAL.append("SL"); LOSS["streak"] += 1
             LOSS["day"] = str(pd.Timestamp.now(tz="Asia/Jerusalem").date())
+    if not done and since and (pd.Timestamp.now(tz="UTC") - pd.Timestamp(since)).total_seconds() > 8 * 3600:
+        events.append(("ВРЕМЯ ВЫШЛО · ЗАКРЫТЬ", float(df.close.iloc[-1]))); done = True
+        JOURNAL.append("TIME")
     if not events: return
     off = OPEN.get("off", 20.0)
     for title, price in events:
@@ -512,7 +513,7 @@ def handle(chat, text):
     s = subs()
     if text == "/start":
         s.add(chat); SUBS.write_text(json.dumps(sorted(s)))
-        send(chat, "🏆 GOLD AI PRO 24.0 включён.\nРабота 24/5, без пауз по сессиям.")
+        send(chat, "🏆 GOLD AI PRO 25.0 включён.\nРабота 24/5, цель TP3.")
     elif text == "/stop":
         s.discard(chat); SUBS.write_text(json.dumps(sorted(s))); send(chat, "Выключено.")
     elif text in ("/signal", "📊 СИГНАЛ"): check(chat)
@@ -522,7 +523,7 @@ def handle(chat, text):
     elif text in ("/status", "📡 СТАТУС"):
         df = fetch(); r = df.iloc[-1]; b, sell = scores(df, len(df)-1)
         ab, _ = alignment(df, len(df)-2, "BUY"); asell, _ = alignment(df, len(df)-2, "SELL")
-        send(chat, f"📡 GOLD AI PRO 24.0\nЦена сейчас ≈ {r.close - offset(df):.2f}\n"
+        send(chat, f"📡 GOLD AI PRO 25.0\nЦена сейчас ≈ {r.close - offset(df):.2f}\n"
                    f"Тренд M15: {'вверх' if r.m15>r.ema50 else 'вниз'} (ADX {r.adx:.0f})\n"
                    f"RSI {r.rsi:.0f} · BUY {b}/5 · SELL {sell}/5\n"
                    f"Таймфреймы M1–H4: BUY {ab}/6 · SELL {asell}/6\n"
@@ -534,7 +535,7 @@ def handle(chat, text):
         from collections import Counter
         c = Counter(JOURNAL)
         send(chat, f"📈 СТАТИСТИКА С ЗАПУСКА\nTP1: {c['TP1']} · TP2: {c['TP2']} · TP3: {c['TP3']}\n"
-                   f"Стопов: {c['SL']} · Безубыток: {c['BE']}\n"
+                   f"Стопов: {c['SL']} · По времени: {c['TIME']}\n"
                    f"Серия убытков: {LOSS['streak']}")
     else: send(chat, "Команды: /signal /impulse /price /status /news /trend /why /stats /stop")
 
@@ -550,7 +551,7 @@ if __name__ == "__main__":
     if not TOKEN: raise SystemExit("Set BOT_TOKEN in Render Environment.")
     threading.Thread(target=health, daemon=True).start()
     threading.Thread(target=auto, daemon=True).start()
-    print("GOLD AI PRO 24.0 started"); off = None
+    print("GOLD AI PRO 25.0 started"); off = None
     while True:
         try:
             r = requests.get(f"{API}/getUpdates", params={"timeout": 30, "offset": off}, timeout=40)
