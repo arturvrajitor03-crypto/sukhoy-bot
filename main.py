@@ -273,9 +273,9 @@ def make_card(df, i, side, entry, impulse=False):
 def signal_caption(df, i, side, entry, impulse=False):
     r,p=df.iloc[i],df.iloc[i-1]
     sl,tp1,tp2,tp3=trade_levels(r,p,side,entry)
-    return (f"{'⚡ ИМПУЛЬС ' if impulse else ''}{'🟢 BUY' if side=='BUY' else '🔴 SELL'} XAUUSD.s\\n"
-            f"Источник: Bybit {SYMBOL} (референс, не точная CFD-котировка)\\n"
-            f"Вход: {entry:.2f} · SL: {sl:.2f}\\nTP1: {tp1:.2f} · TP2: {tp2:.2f} · TP3: {tp3:.2f}\\n"
+    return (f"{'⚡ ИМПУЛЬС ' if impulse else ''}{'🟢 BUY' if side=='BUY' else '🔴 SELL'} XAUUSD.s\n"
+            f"Источник: Bybit {SYMBOL} (референс, не точная CFD-котировка)\n"
+            f"Вход: {entry:.2f} · SL: {sl:.2f}\nTP1: {tp1:.2f} · TP2: {tp2:.2f} · TP3: {tp3:.2f}\n"
             "⚠️ Сигнал не гарантирует прибыль. Проверь котировку и риск перед сделкой.")
 
 def do_signal(chat, impulse=False):
@@ -284,7 +284,7 @@ def do_signal(chat, impulse=False):
         side,reason=detect(df,i,impulse)
         if not side:
             b,s=scores(df.iloc[i])
-            send(chat,f"🟡 WAIT — сигнала нет\\nBUY {b}/7 · SELL {s}/7\\nПричина: {reason}")
+            send(chat,f"🟡 WAIT — сигнала нет\nBUY {b}/7 · SELL {s}/7\nПричина: {reason}")
             return
         entry=float(df.close.iloc[i])
         cap=signal_caption(df,i,side,entry,impulse)
@@ -294,29 +294,29 @@ def do_signal(chat, impulse=False):
         except Exception:
             send(chat,cap)
     except Exception as e:
-        send(chat,"❌ Данные рынка недоступны. Сигнал не выдаю.\\n"+str(e)[:700])
+        send(chat,"❌ Данные рынка недоступны. Сигнал не выдаю.\n"+str(e)[:700])
 
 def price_text():
     result=bybit_get("/v5/market/tickers",{"category":CATEGORY,"symbol":SYMBOL})
     row=result.get("list",[])
     if not row: raise RuntimeError("Нет тикера.")
-    return f"💰 Bybit {SYMBOL}: {row[0].get('lastPrice','—')}\\nЭто reference-котировка, XAUUSD.s CFD может отличаться."
+    return f"💰 Bybit {SYMBOL}: {row[0].get('lastPrice','—')}\nЭто reference-котировка, XAUUSD.s CFD может отличаться."
 
 def status_text():
     df=fetch_market(); i=len(df)-2; r=df.iloc[i]; b,s=scores(r)
-    return (f"📡 GOLD AI PRO 19.0\\nИсточник: Bybit {SYMBOL} reference\\nТренд H1/M15: {bias(r)}\\n"
-            f"ADX M5/M15: {r.adx:.0f}/{r.m15_adx:.0f} · RSI: {r.rsi:.0f}\\nBUY {b}/7 · SELL {s}/7\\n"
-            f"Свеча: {age_minutes(df,i):.1f} мин назад\\nАвтосканирование: каждые {SCAN_SECONDS} сек")
+    return (f"📡 GOLD AI PRO 19.0\nИсточник: Bybit {SYMBOL} reference\nТренд H1/M15: {bias(r)}\n"
+            f"ADX M5/M15: {r.adx:.0f}/{r.m15_adx:.0f} · RSI: {r.rsi:.0f}\nBUY {b}/7 · SELL {s}/7\n"
+            f"Свеча: {age_minutes(df,i):.1f} мин назад\nАвтосканирование: каждые {SCAN_SECONDS} сек")
 
 def trend_text():
     df=fetch_market(); r=df.iloc[-2]
     strength="сильный" if r.adx>=25 else "средний" if r.adx>=MIN_ADX else "слабый / флэт"
-    return f"🔄 ТРЕНД: {bias(r)} · {strength}\\nЦена {r.close:.2f} · EMA20 {r.ema20:.2f} · EMA50 M15 {r.m15_ema50:.2f}\\nADX {r.adx:.0f}/{r.m15_adx:.0f} · RSI {r.rsi:.0f}"
+    return f"🔄 ТРЕНД: {bias(r)} · {strength}\nЦена {r.close:.2f} · EMA20 {r.ema20:.2f} · EMA50 M15 {r.m15_ema50:.2f}\nADX {r.adx:.0f}/{r.m15_adx:.0f} · RSI {r.rsi:.0f}"
 
 def why_text():
     df=fetch_market(); i=len(df)-2; r=df.iloc[i]
     side,reason=detect(df,i); b,s=scores(r)
-    return f"❓ ПОЧЕМУ НЕТ СИГНАЛА\\nЦена {r.close:.2f} · свеча {age_minutes(df,i):.1f} мин\\nТренд {bias(r)} · ADX {r.adx:.0f}/{r.m15_adx:.0f}\\nRSI {r.rsi:.0f} · BUY {b}/7 · SELL {s}/7\\nПричина: {reason}"
+    return f"❓ ПОЧЕМУ НЕТ СИГНАЛА\nЦена {r.close:.2f} · свеча {age_minutes(df,i):.1f} мин\nТренд {bias(r)} · ADX {r.adx:.0f}/{r.m15_adx:.0f}\nRSI {r.rsi:.0f} · BUY {b}/7 · SELL {s}/7\nПричина: {reason}"
 
 def news_text():
     feeds=["https://www.forexlive.com/feed/news","https://feeds.marketwatch.com/marketwatch/topstories/"]
@@ -332,21 +332,21 @@ def news_text():
         except Exception:
             pass
     found=list(dict.fromkeys(found))[:8]
-    return "📰 НОВОСТИ ПО ЗОЛОТУ\\n"+("\\n".join("• "+x for x in found) if found else "Новости сейчас получить не удалось.")
+    return "📰 НОВОСТИ ПО ЗОЛОТУ\n"+("\n".join("• "+x for x in found) if found else "Новости сейчас получить не удалось.")
 
 # ---------------- HANDLERS / AUTO SCAN ----------------
 def handle(chat, text):
     global SUBSCRIBERS
     if text in ("/start","/help"):
         SUBSCRIBERS.add(chat); save_subs()
-        send(chat,"🥇 GOLD AI PRO 19.0 запущен. Автосигналы включены.\\nИсточник — Bybit XAUUSDT reference, CFD XAUUSD.s может отличаться.\\nНажми кнопку СИГНАЛ.")
+        send(chat,"🥇 GOLD AI PRO 19.0 запущен. Автосигналы включены.\nИсточник — Bybit XAUUSDT reference, CFD XAUUSD.s может отличаться.\nНажми кнопку СИГНАЛ.")
     elif text=="/stop":
         SUBSCRIBERS.discard(chat); save_subs(); send(chat,"Автосигналы выключены. Кнопки доступны.")
     elif text in ("/signal","📊 СИГНАЛ"): do_signal(chat)
     elif text in ("/impulse","🚀 ИМПУЛЬС"): do_signal(chat,True)
     elif text in ("/price","💰 ЦЕНА"):
         try: send(chat,price_text())
-        except Exception as e: send(chat,"❌ Цена недоступна.\\n"+str(e)[:700])
+        except Exception as e: send(chat,"❌ Цена недоступна.\n"+str(e)[:700])
     elif text in ("/status","📡 СТАТУС"):
         try: send(chat,status_text())
         except Exception as e: send(chat,"❌ Статус недоступен: "+str(e)[:700])
@@ -358,7 +358,7 @@ def handle(chat, text):
         try: send(chat,why_text())
         except Exception as e: send(chat,"❌ Анализ недоступен: "+str(e)[:700])
     elif text in ("/stats","📈 СТАТИСТИКА"):
-        send(chat,"📈 СТАТИСТИКА\\nВ этой версии журнал сделок ведётся только в памяти процесса.\\nАвтосигналов сегодня: "+str(SIGNALS_TODAY))
+        send(chat,"📈 СТАТИСТИКА\nВ этой версии журнал сделок ведётся только в памяти процесса.\nАвтосигналов сегодня: "+str(SIGNALS_TODAY))
     else:
         send(chat,"Кнопки: СИГНАЛ / ИМПУЛЬС / ЦЕНА / СТАТУС / НОВОСТИ / ТРЕНД / ПОЧЕМУ НЕТ СИГНАЛА / СТАТИСТИКА")
 
