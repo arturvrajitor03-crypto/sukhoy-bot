@@ -227,7 +227,7 @@ def card(df, i, side, entry, strategy):
     b, sell = scores(df, i); cx = W//2
     d.polygon([(cx-90,190),(cx-90,110),(cx-45,155),(cx,95),(cx+45,155),(cx+90,110),(cx+90,190)], fill=gold)
     d.rectangle([cx-90,190,cx+90,208], fill=gold)
-    center(270, "СУХОЙ · XAUUSD", 58, gold)
+    center(270, "GOLD AI PRO 20.0", 58, gold)
     center(370, ("ИМПУЛЬС · " if strategy == "impulse" else "") + side, 84, accent)
     center(450, f"BUY {b}/5 · SELL {sell}/5 · {r.local:%H:%M}", 36, cream)
     d.line([140, 520, W-140, 520], fill=gold, width=3)
@@ -325,7 +325,10 @@ def photo(chat, path, cap):
 def subs(): return set(json.loads(SUBS.read_text())) if SUBS.exists() else set()
 
 def check(chat):
-    df = fetch(); i = len(df) - 2
+    try: df = fetch()
+    except Exception:
+        send(chat, "⚠️ Ошибка данных API. Сигнала нет, ждём свежие данные."); return
+    i = len(df) - 2
     age = (pd.Timestamp.now(tz="UTC") - df.ts.iloc[i]).total_seconds() / 60
     if age > 20:
         b, s = scores(df, i)
@@ -511,7 +514,7 @@ def handle(chat, text):
     s = subs()
     if text == "/start":
         s.add(chat); SUBS.write_text(json.dumps(sorted(s)))
-        send(chat, "🎯 СНАЙПЕР VIP + отдельный ИМПУЛЬС включены.\nАнализ M1+M5+M15+M30+H1+H4 и новости. Пн–пт 24/5.")
+        send(chat, "🏆 GOLD AI PRO 20.0 включён.\nM1+M5+M15+M30+H1+H4 · сигналы, импульсы, новости, развороты.\nПн–пт 24/5.")
     elif text == "/stop":
         s.discard(chat); SUBS.write_text(json.dumps(sorted(s))); send(chat, "Выключено.")
     elif text in ("/signal", "📊 СИГНАЛ"): check(chat)
@@ -521,7 +524,7 @@ def handle(chat, text):
     elif text in ("/status", "📡 СТАТУС"):
         df = fetch(); r = df.iloc[-1]; b, sell = scores(df, len(df)-1)
         ab, _ = alignment(df, len(df)-2, "BUY"); asell, _ = alignment(df, len(df)-2, "SELL")
-        send(chat, f"📡 Тренд M15: {'вверх' if r.m15>r.ema50 else 'вниз'} (ADX {r.adx:.0f})\n"
+        send(chat, f"📡 GOLD AI PRO 20.0\nТренд M15: {'вверх' if r.m15>r.ema50 else 'вниз'} (ADX {r.adx:.0f})\n"
                    f"RSI {r.rsi:.0f} · BUY {b}/5 · SELL {sell}/5\n"
                    f"Таймфреймы M1–H4: BUY {ab}/6 · SELL {asell}/6\n"
                    f"Сессия: {r.session or 'новостная пауза'}")
@@ -548,7 +551,7 @@ if __name__ == "__main__":
     if not TOKEN: raise SystemExit("Set BOT_TOKEN in Render Environment.")
     threading.Thread(target=health, daemon=True).start()
     threading.Thread(target=auto, daemon=True).start()
-    print("Bot started"); off = None
+    print("GOLD AI PRO 20.0 started"); off = None
     while True:
         try:
             r = requests.get(f"{API}/getUpdates", params={"timeout": 30, "offset": off}, timeout=40)
