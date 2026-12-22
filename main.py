@@ -121,15 +121,6 @@ def momentum_signal(df, i):
             and r.close < p.low and 30 < r.rsi < 50 and r.close < r.open and body >= .5*rng)
     return "BUY" if buy else "SELL" if sell else None
 
-def score_signal(df, i):
-    r = df.iloc[i]
-    if not r.session or pd.isna(r.ema50) or pd.isna(r.h1_ema50): return None
-    b = sum([r.m15 > r.ema50, r.h1 > r.h1_ema50, r.close > r.ema20, r.rsi > 50, r.close > r.open])
-    sell = sum([r.m15 < r.ema50, r.h1 < r.h1_ema50, r.close < r.ema20, r.rsi < 50, r.close < r.open])
-    if sell >= 4 and sell > b: return "SELL"
-    if b >= 4 and b > sell: return "BUY"
-    return None
-
 def reversal_impulse(df, i):
     r = df.iloc[i]
     if not r.session or pd.isna(r.range_hi) or not r.vol_avg: return None
@@ -167,15 +158,13 @@ def alignment(df, i, side):
 def pick(df, i):
     t = trend_signal(df, i)
     im = impulse_signal(df, i) or reversal_impulse(df, i)
-    mo, sc = momentum_signal(df, i), score_signal(df, i)
-    if len({x for x in (t, im, mo, sc) if x}) > 1: return None, None
-    side, strat = ((t, "trend") if t else (im or mo, "impulse") if (im or mo)
-                   else (sc, "score") if sc else (None, None))
+    mo = momentum_signal(df, i)
+    if len({x for x in (t, im, mo) if x}) > 1: return None, None
+    side, strat = ((t, "trend") if t else (im or mo, "impulse") if (im or mo) else (None, None))
     if not side: return None, None
     if strat == "impulse": return side, strat
     n, checks = alignment(df, i, side)
     if n < 5 or not (checks[2] and checks[4] and checks[5]): return None, None
-    if strat == "score" and df.iloc[i].adx < 18: return None, None
     return side, strat
 
 def scores(df, i):
@@ -186,8 +175,7 @@ def scores(df, i):
 
 def levels(df, i, side, entry, strategy):
     r, p = df.iloc[i], df.iloc[i-1]; s = 1 if side == "BUY" else -1
-    if strategy == "score": risk = 1.5 * r.atr
-    elif strategy == "impulse": risk = r.atr
+    if strategy == "impulse": risk = r.atr
     else:
         swing = min(p.low, r.low) if s == 1 else max(p.high, r.high)
         risk = min(max(abs(entry-swing), .8*r.atr), 1.6*r.atr)
@@ -227,7 +215,7 @@ def card(df, i, side, entry, strategy):
     b, sell = scores(df, i); cx = W//2
     d.polygon([(cx-90,190),(cx-90,110),(cx-45,155),(cx,95),(cx+45,155),(cx+90,110),(cx+90,190)], fill=gold)
     d.rectangle([cx-90,190,cx+90,208], fill=gold)
-    center(270, "GOLD AI PRO 20.0", 58, gold)
+    center(270, "GOLD AI PRO 23.0 PRO", 58, gold)
     center(370, ("ИМПУЛЬС · " if strategy == "impulse" else "") + side, 84, accent)
     center(450, f"BUY {b}/5 · SELL {sell}/5 · {r.local:%H:%M}", 36, cream)
     d.line([140, 520, W-140, 520], fill=gold, width=3)
@@ -302,12 +290,9 @@ def why_text(df):
              f"Тренд M15: {'вверх' if r.m15 > r.ema50 else 'вниз'} · ADX {r.adx:.0f} (нужно 25, импульс 20)",
              f"RSI {r.rsi:.0f} · BUY {b}/5 · SELL {sell}/5"]
     ab, _ = alignment(df, i, "BUY"); asell, _ = alignment(df, i, "SELL")
-    lines.append(f"Таймфреймы M1–H4: BUY {ab}/6 · SELL {asell}/6 (Снайпер нужно 5/6, импульс отдельно)")
-    sc = score_signal(df, i)
+    lines.append(f"Таймфреймы M1–H4: BUY {ab}/6 · SELL {asell}/6 (нужно 5/6, импульс отдельно)")
     if not r.session:
         lines.append("Причина: новостная пауза.")
-    elif sc:
-        lines.append(f"Score-сигнал {sc} есть, но Снайпер его блокирует: таймфреймы не совпали 5/6.")
     elif r.adx < 20:
         lines.append("Причина: тренд слабый. Ждём импульс с объёмом или усиление тренда.")
     elif r.adx < 25:
@@ -491,7 +476,7 @@ def auto():
                 side, strat = pick(df, i); key = f"{df.ts.iloc[i]}_{side}_{strat}"
                 gap_ok = last is None or (now - last).total_seconds() >= 1800
                 loss_stop = LOSS["streak"] >= 3 and LOSS["day"] == str(now.date())
-                if side and age <= 20 and key not in sent and count < 20 and gap_ok and not loss_stop:
+                if side and age <= 20 and key not in sent and count < 10 and gap_ok and not loss_stop:
                     sent.add(key); count += 1; last = now
                     entry = float(df.close.iloc[i])
                     sl_, tp_, risk_ = levels(df, i, side, entry, strat)
@@ -515,7 +500,7 @@ def handle(chat, text):
     s = subs()
     if text == "/start":
         s.add(chat); SUBS.write_text(json.dumps(sorted(s)))
-        send(chat, "🏆 GOLD AI PRO 20.0 включён.\nM1+M5+M15+M30+H1+H4 · сигналы, импульсы, новости, развороты.\nПн–пт 24/5.")
+        send(chat, "🏆 GOLD AI PRO 23.0 PRO включён.\nРабота 24/5, без пауз по сессиям.")
     elif text == "/stop":
         s.discard(chat); SUBS.write_text(json.dumps(sorted(s))); send(chat, "Выключено.")
     elif text in ("/signal", "📊 СИГНАЛ"): check(chat)
@@ -525,7 +510,7 @@ def handle(chat, text):
     elif text in ("/status", "📡 СТАТУС"):
         df = fetch(); r = df.iloc[-1]; b, sell = scores(df, len(df)-1)
         ab, _ = alignment(df, len(df)-2, "BUY"); asell, _ = alignment(df, len(df)-2, "SELL")
-        send(chat, f"📡 GOLD AI PRO 20.0\nЦена сейчас ≈ {r.close - offset(df):.2f}\n"
+        send(chat, f"📡 GOLD AI PRO 23.0 PRO\nЦена сейчас ≈ {r.close - offset(df):.2f}\n"
                    f"Тренд M15: {'вверх' if r.m15>r.ema50 else 'вниз'} (ADX {r.adx:.0f})\n"
                    f"RSI {r.rsi:.0f} · BUY {b}/5 · SELL {sell}/5\n"
                    f"Таймфреймы M1–H4: BUY {ab}/6 · SELL {asell}/6\n"
@@ -553,7 +538,7 @@ if __name__ == "__main__":
     if not TOKEN: raise SystemExit("Set BOT_TOKEN in Render Environment.")
     threading.Thread(target=health, daemon=True).start()
     threading.Thread(target=auto, daemon=True).start()
-    print("GOLD AI PRO 20.0 started"); off = None
+    print("GOLD AI PRO 23.0 PRO started"); off = None
     while True:
         try:
             r = requests.get(f"{API}/getUpdates", params={"timeout": 30, "offset": off}, timeout=40)
