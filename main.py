@@ -1,6 +1,7 @@
+
 #!/usr/bin/env python3
 # ============================================================
-# GOLD AI PRO SUPER 27.0
+# GOLD AI PRO SUPER 28.0
 # FREE TELEGRAM GOLD ANALYZER
 # BUY / SELL / WAIT
 # M5 + M15 + H1
@@ -16,7 +17,7 @@ import logging
 import xml.etree.ElementTree as ET
 
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime
 from collections import Counter
 
 import requests
@@ -27,7 +28,7 @@ import pandas as pd
 # CONFIG
 # ============================================================
 
-VERSION = "GOLD AI PRO SUPER 27.0"
+VERSION = "GOLD AI PRO SUPER 28.0"
 
 TOKEN = (
     os.environ.get("BOT_TOKEN")
@@ -41,9 +42,7 @@ API = f"https://api.telegram.org/bot{TOKEN}"
 LOT = float(os.environ.get("LOT", "0.01"))
 
 SCAN_SECONDS = 60
-SIGNAL_INTERVAL = 300
 MIN_SIGNAL_GAP = 1800
-
 MAX_SIGNALS_DAY = 5
 MAX_LOSSES_DAY = 3
 
@@ -56,18 +55,17 @@ ATR_TP2 = 2.0
 ATR_TP3 = 3.0
 
 MAX_DATA_AGE = 15
-MAX_TRADE_HOURS = 6
 
 BASE = Path(__file__).resolve().parent
-
 SUBS = BASE / "subs.json"
 STATE = BASE / "open_state.json"
-OFFSET_FILE = BASE / "offset.json"
-
 ASSETS = BASE / "assets"
 
+# Yahoo GC=F is NOT broker XAUUSD.s
+SOURCE = "Yahoo Finance GC=F (proxy)"
+
 # ============================================================
-# TELEGRAM KEYBOARD
+# KEYBOARD
 # ============================================================
 
 KEYS = {
@@ -97,7 +95,6 @@ KEYS = {
 # ============================================================
 
 OPEN = {}
-
 JOURNAL = []
 
 LOSS = {
@@ -108,17 +105,11 @@ LOSS = {
     "losses": 0
 }
 
-LOCK = threading.Lock()
-
-SENT = set()
-
-LAST_SIGNAL = None
-
 SIGNALS_TODAY = 0
+LAST_SIGNAL = 0
+SEEN = set()
 
-# ============================================================
-# LOGGING
-# ============================================================
+LOCK = threading.RLock()
 
 logging.basicConfig(
     level=logging.INFO,
@@ -132,15 +123,12 @@ log = logging.getLogger("GOLD_AI")
 # ============================================================
 
 def tg(method, **kw):
-
     r = requests.post(
         API + "/" + method,
         json=kw,
         timeout=35
     )
-
     r.raise_for_status()
-
     data = r.json()
 
     if not data.get("ok"):
@@ -150,130 +138,102 @@ def tg(method, **kw):
 
 
 def send(chat, text):
-
     try:
-
         tg(
             "sendMessage",
             chat_id=chat,
             text=text,
             reply_markup=KEYS
         )
-
     except Exception as e:
-
         log.error("Telegram send: %s", e)
 
 
 def photo(chat, path, caption):
-
     try:
-
         with open(path, "rb") as f:
-
-            requests.post(
+            r = requests.post(
                 API + "/sendPhoto",
                 data={
                     "chat_id": chat,
-                    "caption": caption
+                    "caption": caption,
+                    "reply_markup": json.dumps(KEYS)
                 },
-                files={
-                    "photo": f
-                },
+                files={"photo": f},
                 timeout=60
             )
+            r.raise_for_status()
+
+            if not r.json().get("ok"):
+                raise RuntimeError(r.text)
 
     except Exception as e:
-
         log.error("Photo send: %s", e)
-
         send(chat, caption)
 
 
 def subs():
-
     try:
-
-        return set(
-            json.loads(SUBS.read_text())
-        )
-
+        return set(json.loads(SUBS.read_text()))
     except Exception:
-
         return set()
 
 
 def save_subs(s):
-
-    SUBS.write_text(
-        json.dumps(
-            sorted(s),
-            ensure_ascii=False
+    try:
+        SUBS.write_text(
+            json.dumps(sorted(s), ensure_ascii=False)
         )
-    )
+    except Exception as e:
+        log.error("Save subscribers: %s", e)
 
 
 # ============================================================
-# SAVE / RESTORE STATE
+# SAVE / RESTORE
 # ============================================================
 
 def save_state():
-
     try:
-
         data = {
             "open": OPEN,
             "journal": JOURNAL[-1000:],
-            "loss": LOSS
+            "loss": LOSS,
+            "signals_today": SIGNALS_TODAY,
+            "last_signal": LAST_SIGNAL
         }
 
         STATE.write_text(
-            json.dumps(
-                data,
-                ensure_ascii=False
-            )
+            json.dumps(data, ensure_ascii=False)
         )
 
     except Exception as e:
-
         log.error("State save: %s", e)
 
 
 def load_state():
-
-    global OPEN
+    global SIGNALS_TODAY, LAST_SIGNAL
 
     try:
+        data = json.loads(STATE.read_text())
 
-        data = json.loads(
-            STATE.read_text()
-        )
+        OPEN.update(data.get("open") or {})
+        JOURNAL.extend(data.get("journal") or [])
+        LOSS.update(data.get("loss") or {})
 
-        OPEN.update(
-            data.get("open") or {}
-        )
-
-        JOURNAL.extend(
-            data.get("journal") or []
-        )
-
-        LOSS.update(
-            data.get("loss") or {}
-        )
+        SIGNALS_TODAY = int(data.get("signals_today", 0))
+        LAST_SIGNAL = float(data.get("last_signal", 0))
 
     except Exception:
-
         pass
 
 
 # ============================================================
 # MARKET DATA
-# Yahoo GC=F candles + Gold API spot price
-# Not guaranteed identical to broker XAUUSD.s
+# Yahoo GC=F candles
+# NOT EXACT BROKER XAUUSD.s
 # ============================================================
 
 def fetch():
-
     url = (
         "https://query1.finance.yahoo.com/"
         "v8/finance/chart/GC%3DF"
@@ -287,110 +247,73 @@ def fetch():
     r = requests.get(
         url,
         params=params,
-        headers={
-            "User-Agent": "Mozilla/5.0"
-        },
+        headers={"User-Agent": "Mozilla/5.0"},
         timeout=30
     )
 
     r.raise_for_status()
-
     data = r.json()
 
     result = data["chart"]["result"][0]
-
     q = result["indicators"]["quote"][0]
 
     df = pd.DataFrame({
-
         "ts": pd.to_datetime(
             result["timestamp"],
             unit="s",
             utc=True
         ),
-
         "open": q["open"],
         "high": q["high"],
         "low": q["low"],
         "close": q["close"],
-        "volume": q["volume"]
-
+        "volume": q.get("volume")
     })
 
-    df = df.dropna().reset_index(drop=True)
+    df = df.dropna(
+        subset=["open", "high", "low", "close"]
+    ).reset_index(drop=True)
 
     if len(df) < 200:
+        raise RuntimeError("Недостаточно свечей")
 
-        raise RuntimeError(
-            "Недостаточно свечей"
-        )
+    # EMA
+    for n in (20, 50, 200):
+        df[f"ema{n}"] = df.close.ewm(
+            span=n,
+            adjust=False
+        ).mean()
 
-    # ---------------- EMA ----------------
-
-    df["ema20"] = df.close.ewm(
-        span=20,
-        adjust=False
-    ).mean()
-
-    df["ema50"] = df.close.ewm(
-        span=50,
-        adjust=False
-    ).mean()
-
-    df["ema200"] = df.close.ewm(
-        span=200,
-        adjust=False
-    ).mean()
-
-    # ---------------- RSI ----------------
-
+    # RSI
     delta = df.close.diff()
 
-    up = delta.clip(
-        lower=0
-    ).ewm(
+    up = delta.clip(lower=0).ewm(
         alpha=1/14,
         adjust=False
     ).mean()
 
-    down = (-delta.clip(
-        upper=0
-    )).ewm(
+    down = (-delta.clip(upper=0)).ewm(
         alpha=1/14,
         adjust=False
     ).mean()
 
-    rs = up / down.replace(
-        0,
-        np.nan
-    )
+    rs = up / down.replace(0, np.nan)
 
     df["rsi"] = 100 - 100 / (1 + rs)
 
-    # ---------------- ATR ----------------
-
-    tr = pd.concat(
-
-        [
-            df.high - df.low,
-
-            (df.high - df.close.shift()).abs(),
-
-            (df.low - df.close.shift()).abs()
-
-        ],
-
-        axis=1
-
-    ).max(axis=1)
+    # ATR
+    tr = pd.concat([
+        df.high - df.low,
+        (df.high - df.close.shift()).abs(),
+        (df.low - df.close.shift()).abs()
+    ], axis=1).max(axis=1)
 
     df["atr"] = tr.ewm(
         alpha=1/14,
         adjust=False
     ).mean()
 
-    # ---------------- MACD ----------------
-
+    # MACD
     e12 = df.close.ewm(
         span=12,
         adjust=False
@@ -408,19 +331,12 @@ def fetch():
         adjust=False
     ).mean()
 
-    # ---------------- M15 ----------------
-
-    m15 = df.set_index(
-        "ts"
-    ).resample(
-        "15min"
-    ).agg({
-
+    # M15 candles
+    m15 = df.set_index("ts").resample("15min").agg({
         "open": "first",
         "high": "max",
         "low": "min",
         "close": "last"
-
     }).dropna().reset_index()
 
     m15["ema50"] = m15.close.ewm(
@@ -433,15 +349,10 @@ def fetch():
         adjust=False
     ).mean()
 
-    m15["slope"] = (
-        m15.ema50 -
-        m15.ema50.shift(3)
-    )
+    m15["slope"] = m15.ema50 - m15.ema50.shift(3)
 
     # ADX
-
     plus = m15.high.diff()
-
     minus = -m15.low.diff()
 
     plus_dm = np.where(
@@ -456,48 +367,30 @@ def fetch():
         0
     )
 
-    trm = pd.concat(
-
-        [
-            m15.high - m15.low,
-
-            (m15.high - m15.close.shift()).abs(),
-
-            (m15.low - m15.close.shift()).abs()
-
-        ],
-
-        axis=1
-
-    ).max(axis=1)
+    trm = pd.concat([
+        m15.high - m15.low,
+        (m15.high - m15.close.shift()).abs(),
+        (m15.low - m15.close.shift()).abs()
+    ], axis=1).max(axis=1)
 
     atrm = trm.ewm(
         alpha=1/14,
         adjust=False
     ).mean()
 
-    pdi = (
-        100 *
-        pd.Series(plus_dm).ewm(
-            alpha=1/14,
-            adjust=False
-        ).mean() /
-        atrm
-    )
+    pdi = 100 * pd.Series(plus_dm, index=m15.index).ewm(
+        alpha=1/14,
+        adjust=False
+    ).mean() / atrm
 
-    mdi = (
-        100 *
-        pd.Series(minus_dm).ewm(
-            alpha=1/14,
-            adjust=False
-        ).mean() /
-        atrm
-    )
+    mdi = 100 * pd.Series(minus_dm, index=m15.index).ewm(
+        alpha=1/14,
+        adjust=False
+    ).mean() / atrm
 
-    dx = (
-        100 *
-        abs(pdi - mdi) /
-        (pdi + mdi).replace(0, np.nan)
+    dx = 100 * abs(pdi - mdi) / (pdi + mdi).replace(
+        0,
+        np.nan
     )
 
     m15["adx"] = dx.ewm(
@@ -505,19 +398,14 @@ def fetch():
         adjust=False
     ).mean()
 
-    # ---------------- H1 ----------------
+    m15["valid"] = m15.ts + pd.Timedelta(minutes=15)
 
-    h1 = df.set_index(
-        "ts"
-    ).resample(
-        "60min"
-    ).agg({
-
+    # H1 candles
+    h1 = df.set_index("ts").resample("60min").agg({
         "open": "first",
         "high": "max",
         "low": "min",
         "close": "last"
-
     }).dropna().reset_index()
 
     h1["ema50"] = h1.close.ewm(
@@ -530,133 +418,75 @@ def fetch():
         adjust=False
     ).mean()
 
-    # Avoid using future or incomplete candles
-
-    m15["valid"] = (
-        m15.ts +
-        pd.Timedelta(minutes=15)
-    )
-
-    h1["valid"] = (
-        h1.ts +
-        pd.Timedelta(hours=1)
-    )
+    h1["valid"] = h1.ts + pd.Timedelta(hours=1)
 
     df = pd.merge_asof(
-
         df,
-
-        m15[
-            [
-                "valid",
-                "close",
-                "ema50",
-                "ema200",
-                "slope",
-                "adx"
-            ]
-        ].rename(
-
-            columns={
-                "close": "m15",
-                "ema50": "m15_ema50",
-                "ema200": "m15_ema200"
-            }
-
-        ),
-
+        m15[[
+            "valid", "close", "ema50", "ema200", "slope", "adx"
+        ]].rename(columns={
+            "close": "m15",
+            "ema50": "m15_ema50",
+            "ema200": "m15_ema200"
+        }),
         left_on="ts",
         right_on="valid",
         direction="backward"
-
     )
 
     df = pd.merge_asof(
-
         df,
-
-        h1[
-            [
-                "valid",
-                "close",
-                "ema50",
-                "ema200"
-            ]
-        ].rename(
-
-            columns={
-                "close": "h1",
-                "ema50": "h1_ema50",
-                "ema200": "h1_ema200"
-            }
-
-        ),
-
+        h1[[
+            "valid", "close", "ema50", "ema200"
+        ]].rename(columns={
+            "close": "h1",
+            "ema50": "h1_ema50",
+            "ema200": "h1_ema200"
+        }),
         left_on="ts",
         right_on="valid",
         direction="backward"
-
-    )
-
-    df["local"] = df.ts.dt.tz_convert(
-        "Asia/Jerusalem"
     )
 
     return df
 
 
 # ============================================================
-# SPOT PRICE
+# DATA CHECK
 # ============================================================
 
-def spot_price():
+def check_data(df):
+    if df is None or len(df) < 200:
+        raise RuntimeError("Недостаточно свечей")
 
-    url = "https://api.gold-api.com/price/XAU"
+    i = len(df) - 2
+    r = df.iloc[i]
 
-    r = requests.get(
-        url,
-        timeout=15
-    )
+    age = (
+        pd.Timestamp.now(tz="UTC") - r.ts
+    ).total_seconds() / 60
 
-    r.raise_for_status()
+    if age < -1:
+        raise RuntimeError("Некорректное время свечи")
 
-    price = float(
-        r.json()["price"]
-    )
-
-    if not np.isfinite(price):
-
+    if age > MAX_DATA_AGE:
         raise RuntimeError(
-            "Invalid spot price"
+            f"Устаревшие данные: {age:.1f} минут"
         )
 
-    return price
+    for name in (
+        "close", "atr", "rsi", "adx",
+        "ema20", "ema50", "m15", "h1"
+    ):
+        if pd.isna(r[name]):
+            raise RuntimeError(
+                f"Нет значения индикатора {name}"
+            )
 
+    if r.close <= 0 or r.atr <= 0:
+        raise RuntimeError("Некорректная цена или ATR")
 
-def offset(df):
-
-    spot = spot_price()
-
-    futures = float(
-        df.close.iloc[-1]
-    )
-
-    off = futures - spot
-
-    if not -100 <= off <= 100:
-
-        raise RuntimeError(
-            "Price mismatch too large"
-        )
-
-    return off
-
-
-def price_now(df):
-
-    return float(
-        df.close.iloc[-1]
-    ) - offset(df)
+    return i
 
 
 # ============================================================
@@ -664,11 +494,9 @@ def price_now(df):
 # ============================================================
 
 def scores(df, i):
-
     r = df.iloc[i]
 
     buy = 0
-
     sell = 0
 
     if r.m15 > r.m15_ema50:
@@ -716,40 +544,23 @@ def scores(df, i):
     return buy, sell
 
 
-# ============================================================
-# SIGNAL
-# ============================================================
-
 def pick(df, i):
-
     r = df.iloc[i]
 
-    if pd.isna(r.adx):
-
-        return None
-
-    if pd.isna(r.atr):
-
+    if pd.isna(r.adx) or pd.isna(r.atr):
         return None
 
     if r.adx < MIN_ADX:
-
         return None
 
     buy, sell = scores(df, i)
 
-    # Avoid overbought / oversold chasing
-
     if buy >= MIN_SCORE and buy > sell:
-
         if 52 <= r.rsi <= 72:
-
             return "BUY"
 
     if sell >= MIN_SCORE and sell > buy:
-
         if 28 <= r.rsi <= 48:
-
             return "SELL"
 
     return None
@@ -760,22 +571,18 @@ def pick(df, i):
 # ============================================================
 
 def levels(df, i, side, entry):
-
     r = df.iloc[i]
 
     s = 1 if side == "BUY" else -1
 
     risk = max(
-        ATR_SL * r.atr,
+        ATR_SL * float(r.atr),
         0.5
     )
 
     sl = entry - s * risk
-
     tp1 = entry + s * risk * ATR_TP1
-
     tp2 = entry + s * risk * ATR_TP2
-
     tp3 = entry + s * risk * ATR_TP3
 
     return sl, tp1, tp2, tp3, risk
@@ -783,298 +590,125 @@ def levels(df, i, side, entry):
 
 # ============================================================
 # SIGNAL CARD
-# PRESERVE YOUR IMAGES
 # ============================================================
 
 def card(df, i, side, entry):
-
     from PIL import Image, ImageDraw, ImageFont
 
     image_name = (
-
         "IMG-20261221-WA3088.jpg"
-
         if side == "BUY"
-
         else "IMG-20261221-WA7728.jpg"
-
     )
 
     art_path = ASSETS / image_name
 
     sl, tp1, tp2, tp3, risk = levels(
-        df,
-        i,
-        side,
-        entry
+        df, i, side, entry
     )
 
-    off = offset(df)
-
-    s = 1 if side == "BUY" else -1
-
     def font(size):
-
         try:
-
             return ImageFont.truetype(
-
                 "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
-
                 size
-
             )
-
         except Exception:
-
             return ImageFont.load_default()
 
     if art_path.exists():
+        a = Image.open(art_path).convert("RGB")
+        a.thumbnail((1080, 1080))
 
-        a = Image.open(
-            art_path
-        ).convert("RGB")
-
-        a.thumbnail(
-            (1080, 1080)
-        )
-
-        img = Image.new(
-            "RGB",
-            (1080, 1750),
-            (0, 0, 0)
-        )
+        img = Image.new("RGB", (1080, 1750), (0, 0, 0))
 
         img.paste(
-
             a,
-
-            (
-                (1080 - a.width) // 2,
-                0
-            )
-
+            ((1080 - a.width) // 2, 0)
         )
 
         d = ImageDraw.Draw(img)
 
         def c(y, t, size, fill):
-
             d.text(
-
                 (540, y),
-
                 t,
-
                 font=font(size),
-
                 fill=fill,
-
                 anchor="mm",
-
                 stroke_width=3,
-
                 stroke_fill=(0, 0, 0)
-
             )
 
-        c(
-            1160,
-            f"{side} · ВХОД {entry-off:.2f}",
-            78,
-            (212, 175, 55)
-        )
-
-        c(
-            1270,
-            f"SL {sl-off:.2f}",
-            72,
-            (255, 90, 90)
-        )
-
-        c(
-            1380,
-            f"TP1 {tp1-off:.2f}",
-            72,
-            (120, 255, 170)
-        )
-
-        c(
-            1490,
-            f"TP2 {tp2-off:.2f}",
-            72,
-            (120, 255, 170)
-        )
-
-        c(
-            1600,
-            f"TP3 {tp3-off:.2f}",
-            72,
-            (120, 255, 170)
-        )
+        c(1160, f"{side} · ВХОД {entry:.2f}", 78, (212, 175, 55))
+        c(1270, f"SL {sl:.2f}", 72, (255, 90, 90))
+        c(1380, f"TP1 {tp1:.2f}", 72, (120, 255, 170))
+        c(1490, f"TP2 {tp2:.2f}", 72, (120, 255, 170))
+        c(1600, f"TP3 {tp3:.2f}", 72, (120, 255, 170))
 
         path = BASE / "signal_card.png"
-
         img.save(path)
-
         return path
-
-    # fallback card
 
     W, H = 1000, 1400
 
-    img = Image.new(
-        "RGB",
-        (W, H),
-        (5, 5, 8)
-    )
-
+    img = Image.new("RGB", (W, H), (5, 5, 8))
     d = ImageDraw.Draw(img)
 
     gold = (212, 175, 55)
-
-    accent = (
-
-        (46, 204, 113)
-
-        if side == "BUY"
-
-        else (255, 64, 64)
-
-    )
+    accent = (46, 204, 113) if side == "BUY" else (255, 64, 64)
 
     def center(y, text, size, fill):
-
         d.text(
-
             (W / 2, y),
-
             text,
-
             font=font(size),
-
             fill=fill,
-
             anchor="mm"
-
         )
 
-    for inset, wdt in [
-
-        (24, 6),
-
-        (48, 2),
-
-        (70, 1)
-
-    ]:
-
+    for inset, wdt in [(24, 6), (48, 2), (70, 1)]:
         d.rectangle(
-
-            [
-                inset,
-                inset,
-                W - inset,
-                H - inset
-            ],
-
+            [inset, inset, W - inset, H - inset],
             outline=gold,
-
             width=wdt
-
         )
 
-    center(
-        270,
-        VERSION,
-        58,
-        gold
-    )
-
-    center(
-        370,
-        side,
-        84,
-        accent
-    )
-
-    center(
-        540,
-        f"ВХОД {entry-off:.2f}",
-        62,
-        gold
-    )
-
-    center(
-        650,
-        f"SL {sl-off:.2f}",
-        62,
-        (255, 100, 100)
-    )
-
-    center(
-        760,
-        f"TP1 {tp1-off:.2f}",
-        62,
-        (120, 255, 170)
-    )
-
-    center(
-        870,
-        f"TP2 {tp2-off:.2f}",
-        62,
-        (120, 255, 170)
-    )
-
-    center(
-        980,
-        f"TP3 {tp3-off:.2f}",
-        62,
-        (120, 255, 170)
-    )
+    center(270, VERSION, 58, gold)
+    center(370, side, 84, accent)
+    center(540, f"ВХОД {entry:.2f}", 62, gold)
+    center(650, f"SL {sl:.2f}", 62, (255, 100, 100))
+    center(760, f"TP1 {tp1:.2f}", 62, (120, 255, 170))
+    center(870, f"TP2 {tp2:.2f}", 62, (120, 255, 170))
+    center(980, f"TP3 {tp3:.2f}", 62, (120, 255, 170))
 
     path = BASE / "signal_card.png"
-
     img.save(path)
-
     return path
 
 
 def caption(df, i, side, entry):
-
     sl, tp1, tp2, tp3, risk = levels(
-        df,
-        i,
-        side,
-        entry
+        df, i, side, entry
     )
 
-    off = offset(df)
+    r = df.iloc[i]
 
     return (
-
         f"{'🟢' if side == 'BUY' else '🔴'} "
-
-        f"{side} XAUUSD.s\n\n"
-
-        f"Вход: {entry-off:.2f}\n"
-
-        f"SL: {sl-off:.2f}\n"
-
-        f"TP1: {tp1-off:.2f}\n"
-
-        f"TP2: {tp2-off:.2f}\n"
-
-        f"TP3: {tp3-off:.2f}\n\n"
-
-        f"ADX: {df.iloc[i].adx:.1f}\n"
-
-        f"RSI: {df.iloc[i].rsi:.1f}\n\n"
-
+        f"{side} GC=F / GOLD PROXY\n\n"
+        f"Вход: {entry:.2f}\n"
+        f"SL: {sl:.2f}\n"
+        f"TP1: {tp1:.2f}\n"
+        f"TP2: {tp2:.2f}\n"
+        f"TP3: {tp3:.2f}\n\n"
+        f"ADX: {r.adx:.1f}\n"
+        f"RSI: {r.rsi:.1f}\n"
+        f"ATR: {r.atr:.2f}\n\n"
         f"Лот: {LOT:.2f}\n"
-
-        f"⚠️ Цена источника может отличаться от брокера."
-
+        f"Источник: {SOURCE}\n\n"
+        "⚠️ Цена может отличаться от XAUUSD.s MT5/Bybit.\n"
+        "Это аналитический сигнал, не исполненная сделка."
     )
 
 
@@ -1083,125 +717,64 @@ def caption(df, i, side, entry):
 # ============================================================
 
 NEWS_FEEDS = [
-
     "https://www.forexlive.com/feed/news",
-
     "https://feeds.marketwatch.com/marketwatch/topstories/",
-
     "https://www.federalreserve.gov/feeds/press_all.xml"
-
 ]
 
 NEWS_WORDS = (
-
-    "gold",
-    "fed",
-    "federal reserve",
-    "cpi",
-    "inflation",
-    "jobs report",
-    "nonfarm",
-    "payroll",
-    "interest rate",
-    "powell",
-    "dollar",
-    "treasury",
-    "fomc",
-    "gdp",
-    "pce",
-    "unemployment"
-
+    "gold", "fed", "federal reserve", "cpi",
+    "inflation", "jobs report", "nonfarm",
+    "payroll", "interest rate", "powell",
+    "dollar", "treasury", "fomc", "gdp",
+    "pce", "unemployment"
 )
 
 
 def fetch_news(limit=10):
-
     items = []
 
     for url in NEWS_FEEDS:
-
         try:
-
             r = requests.get(
-
                 url,
-
-                headers={
-                    "User-Agent": "Mozilla/5.0"
-                },
-
+                headers={"User-Agent": "Mozilla/5.0"},
                 timeout=15
-
             )
 
-            root = ET.fromstring(
-                r.content
-            )
+            r.raise_for_status()
+            root = ET.fromstring(r.content)
 
             for item in root.iter():
-
-                title = (
-
-                    item.findtext("title")
-
-                    or ""
-
-                ).strip()
-
+                title = (item.findtext("title") or "").strip()
                 low = title.lower()
 
-                if (
-
-                    title
-
-                    and any(
-                        w in low
-                        for w in NEWS_WORDS
-                    )
-
-                ):
-
+                if title and any(w in low for w in NEWS_WORDS):
                     items.append(title)
 
-        except Exception:
-
-            continue
+        except Exception as e:
+            log.warning("News feed failed: %s", e)
 
     out = []
-
     seen = set()
 
     for title in items:
-
         if title not in seen:
-
             seen.add(title)
-
             out.append(title)
 
     return out[:limit]
 
 
 def news_text():
-
     items = fetch_news()
 
     if not items:
-
-        return (
-            "📰 Важных новостей "
-            "не найдено."
-        )
+        return "📰 Важных новостей не найдено."
 
     return (
-
         "📰 НОВОСТИ ЗОЛОТА\n\n"
-
-        + "\n".join(
-            "• " + x
-            for x in items
-        )
-
+        + "\n".join("• " + x for x in items)
     )
 
 
@@ -1210,40 +783,25 @@ def news_text():
 # ============================================================
 
 def trend_text(df):
-
-    r = df.iloc[-2]
+    i = len(df) - 2
+    r = df.iloc[i]
 
     side = (
-
         "ВВЕРХ 🟢"
-
         if r.m15 > r.m15_ema50
-
         else "ВНИЗ 🔴"
-
     )
 
-    buy, sell = scores(
-        df,
-        len(df) - 2
-    )
-
-    price = price_now(df)
+    buy, sell = scores(df, i)
 
     return (
-
         f"🔄 ТРЕНД M15: {side}\n\n"
-
-        f"Цена: {price:.2f}\n"
-
+        f"Цена GC=F: {r.close:.2f}\n"
         f"ADX: {r.adx:.1f}\n"
-
         f"RSI: {r.rsi:.1f}\n\n"
-
         f"BUY: {buy}/7\n"
-
-        f"SELL: {sell}/7"
-
+        f"SELL: {sell}/7\n\n"
+        f"Источник: {SOURCE}"
     )
 
 
@@ -1252,149 +810,65 @@ def trend_text(df):
 # ============================================================
 
 def why_text(df):
-
     i = len(df) - 2
-
     r = df.iloc[i]
 
-    buy, sell = scores(
-        df,
-        i
-    )
-
+    buy, sell = scores(df, i)
     reasons = []
 
     if r.adx < MIN_ADX:
-
-        reasons.append(
-            "ADX ниже минимума"
-        )
+        reasons.append("ADX ниже минимума")
 
     if buy < MIN_SCORE and sell < MIN_SCORE:
-
-        reasons.append(
-            "Недостаточно подтверждений"
-        )
+        reasons.append("Недостаточно подтверждений")
 
     if buy == sell:
-
-        reasons.append(
-            "Нет преимущества направления"
-        )
+        reasons.append("Нет преимущества направления")
 
     if not reasons:
-
-        reasons.append(
-            "Нет чистого входа"
-        )
+        reasons.append("Нет чистого входа")
 
     return (
-
         "❓ ПОЧЕМУ НЕТ СИГНАЛА\n\n"
-
-        f"Цена: {price_now(df):.2f}\n"
-
+        f"Цена GC=F: {r.close:.2f}\n"
         f"ADX: {r.adx:.1f}\n"
-
         f"RSI: {r.rsi:.1f}\n"
-
         f"BUY: {buy}/7\n"
-
         f"SELL: {sell}/7\n\n"
-
-        + "\n".join(
-            "• " + x
-            for x in reasons
-        )
-
+        + "\n".join("• " + x for x in reasons)
     )
 
 
 # ============================================================
-# CHECK SIGNAL
+# SIGNAL CHECK
 # ============================================================
 
 def check(chat):
-
     try:
-
         df = fetch()
+        i = check_data(df)
 
-        i = len(df) - 2
-
-        age = (
-
-            pd.Timestamp.now(
-                tz="UTC"
-            ) - df.ts.iloc[i]
-
-        ).total_seconds() / 60
-
-        if age > MAX_DATA_AGE:
-
-            send(
-
-                chat,
-
-                "⚠️ Данные устарели.\n"
-                "Сигнал запрещён."
-
-            )
-
-            return
-
-        side = pick(
-            df,
-            i
-        )
+        side = pick(df, i)
 
         if not side:
-
-            send(
-                chat,
-                why_text(df)
-            )
-
+            send(chat, why_text(df))
             return
 
-        entry = float(
-            df.close.iloc[i]
-        )
+        entry = float(df.close.iloc[i])
 
-        text = caption(
-            df,
-            i,
-            side,
-            entry
-        )
+        text = caption(df, i, side, entry)
+        pic = card(df, i, side, entry)
 
-        pic = card(
-            df,
-            i,
-            side,
-            entry
-        )
-
-        photo(
-            chat,
-            pic,
-            text
-        )
+        photo(chat, pic, text)
 
     except Exception as e:
-
-        log.error(
-            "Signal error: %s",
-            e
-        )
+        log.error("Signal error: %s", e)
 
         send(
-
             chat,
-
-            "⚠️ Ошибка данных.\n"
+            "⚠️ ОШИБКА ДАННЫХ\n\n"
+            f"Причина: {str(e)[:500]}\n\n"
             "Сигнала нет."
-
         )
 
 
@@ -1403,192 +877,141 @@ def check(chat):
 # ============================================================
 
 def impulse_text(df):
+    i = len(df) - 2
+    r = df.iloc[i]
 
-    r = df.iloc[-2]
-
-    body = abs(
-        r.close - r.open
-    )
-
+    body = abs(r.close - r.open)
     atr = r.atr
 
     if atr <= 0:
-
         return "🚀 Импульс не определён."
 
     strength = body / atr
 
     if strength >= 1.5:
-
         direction = (
-
             "ВВЕРХ 🟢"
-
             if r.close > r.open
-
             else "ВНИЗ 🔴"
-
         )
 
         return (
-
             "🚀 СИЛЬНЫЙ ИМПУЛЬС\n\n"
-
             f"Направление: {direction}\n"
-
             f"Сила: {strength:.2f} ATR\n"
-
-            f"Цена: {price_now(df):.2f}\n\n"
-
-            "⚠️ Не входить вслепую "
-            "после длинной свечи."
-
+            f"Цена GC=F: {r.close:.2f}\n\n"
+            "⚠️ Не входить вслепую после длинной свечи.\n"
+            f"Источник: {SOURCE}"
         )
 
     return (
-
         "🚀 СИЛЬНОГО ИМПУЛЬСА НЕТ\n\n"
-
-        f"Сила: {strength:.2f} ATR"
-
+        f"Сила: {strength:.2f} ATR\n"
+        f"Цена GC=F: {r.close:.2f}"
     )
 
 
 # ============================================================
 # TP MONITOR
+# Conservative candle handling:
+# if SL and TP touch in the same candle, SL is counted first.
 # ============================================================
 
 def check_tp(chats):
+    global OPEN
 
-    if not OPEN:
+    with LOCK:
+        if not OPEN:
+            return
 
-        return
+        trade = dict(OPEN)
 
     try:
-
         df = fetch()
+        i = check_data(df)
+        r = df.iloc[i]
 
-        r = df.iloc[-2]
-
-        side = OPEN["side"]
+        side = trade["side"]
 
         s = 1 if side == "BUY" else -1
 
         events = []
-
         done = False
 
-        for name in (
-
-            "tp1",
-            "tp2",
-            "tp3"
-
-        ):
-
-            if name in OPEN["hit"]:
-
-                continue
-
-            target = OPEN[name]
-
-            hit = (
-
-                r.high >= target
-
-                if s == 1
-
-                else r.low <= target
-
-            )
-
-            if hit:
-
-                OPEN["hit"].append(
-                    name
-                )
-
-                events.append(
-                    name.upper()
-                )
-
-                if name == "tp3":
-
-                    done = True
-
         stop = (
-
-            r.low <= OPEN["sl"]
-
+            r.low <= trade["sl"]
             if s == 1
-
-            else r.high >= OPEN["sl"]
-
+            else r.high >= trade["sl"]
         )
 
+        targets = [
+            ("tp1", "TP1"),
+            ("tp2", "TP2"),
+            ("tp3", "TP3")
+        ]
+
         if stop:
-
-            events.append(
-                "SL"
-            )
-
+            events.append("SL")
             done = True
 
+        else:
+            for name, label in targets:
+                if name in trade["hit"]:
+                    continue
+
+                target = trade[name]
+
+                hit = (
+                    r.high >= target
+                    if s == 1
+                    else r.low <= target
+                )
+
+                if hit:
+                    trade["hit"].append(name)
+                    events.append(label)
+
+                    if name == "tp3":
+                        done = True
+
+        with LOCK:
+            if OPEN and OPEN.get("since") == trade.get("since"):
+                OPEN.update(trade)
+
         for event in events:
-
             text = (
-
                 f"📊 СДЕЛКА {event}\n\n"
-
                 f"{side}\n"
-
-                f"Вход: {OPEN['entry']:.2f}\n"
-
-                f"SL: {OPEN['sl']:.2f}\n"
-
-                f"TP1: {OPEN['tp1']:.2f}\n"
-
-                f"TP2: {OPEN['tp2']:.2f}\n"
-
-                f"TP3: {OPEN['tp3']:.2f}"
-
+                f"Вход: {trade['entry']:.2f}\n"
+                f"SL: {trade['sl']:.2f}\n"
+                f"TP1: {trade['tp1']:.2f}\n"
+                f"TP2: {trade['tp2']:.2f}\n"
+                f"TP3: {trade['tp3']:.2f}\n\n"
+                "⚠️ Мониторинг свечей, не реальное исполнение."
             )
 
             for chat in chats:
-
-                send(
-                    chat,
-                    text
-                )
+                send(chat, text)
 
         if done:
+            result = events[-1] if events else "UNKNOWN"
 
-            JOURNAL.append(
-                events[-1]
-            )
+            with LOCK:
+                JOURNAL.append(result)
 
-            if events[-1] == "SL":
+                if result == "SL":
+                    LOSS["streak"] += 1
+                    LOSS["losses"] += 1
+                else:
+                    LOSS["streak"] = 0
+                    LOSS["wins"] += 1
 
-                LOSS["streak"] += 1
-
-                LOSS["losses"] += 1
-
-            else:
-
-                LOSS["streak"] = 0
-
-                LOSS["wins"] += 1
-
-            OPEN.clear()
+                OPEN.clear()
 
         save_state()
 
     except Exception as e:
-
-        log.error(
-            "TP monitor: %s",
-            e
-        )
+        log.error("TP monitor: %s", e)
 
 
 # ============================================================
@@ -1596,559 +1019,233 @@ def check_tp(chats):
 # ============================================================
 
 def auto():
-
     global LAST_SIGNAL
     global SIGNALS_TODAY
 
     load_state()
 
-    seen = set()
-
     last_scan = 0
 
     while True:
-
         try:
-
-            now = pd.Timestamp.now(
-                tz="Asia/Jerusalem"
-            )
+            now = datetime.now().astimezone()
 
             if time.time() - last_scan >= SCAN_SECONDS:
-
                 last_scan = time.time()
 
                 df = fetch()
-
-                i = len(df) - 2
-
-                age = (
-
-                    pd.Timestamp.now(
-                        tz="UTC"
-                    ) - df.ts.iloc[i]
-
-                ).total_seconds() / 60
+                i = check_data(df)
 
                 chats = subs()
 
                 env_chat = (
-
-                    os.environ.get(
-                        "TELEGRAM_CHAT_ID"
-                    )
-
-                    or os.environ.get(
-                        "CHAT_ID"
-                    )
-
+                    os.environ.get("TELEGRAM_CHAT_ID")
+                    or os.environ.get("CHAT_ID")
                 )
 
                 if env_chat:
-
-                    chats.add(
-                        int(env_chat)
-                    )
-
-                # TP monitor
+                    try:
+                        chats.add(int(env_chat))
+                    except Exception:
+                        pass
 
                 if OPEN:
-
-                    check_tp(
-                        chats
-                    )
-
+                    check_tp(chats)
                     time.sleep(1)
-
                     continue
 
-                # Data freshness
-
-                if age > MAX_DATA_AGE:
-
-                    log.warning(
-                        "Old market data"
-                    )
-
-                    continue
-
-                # Daily reset
-
-                day = str(
-                    now.date()
-                )
+                day = str(now.date())
 
                 if LOSS["day"] != day:
-
                     LOSS["day"] = day
-
                     LOSS["streak"] = 0
-
                     SIGNALS_TODAY = 0
 
-                # Daily safety limits
-
                 if SIGNALS_TODAY >= MAX_SIGNALS_DAY:
-
+                    log.warning("Daily signal limit reached")
                     continue
 
                 if LOSS["streak"] >= MAX_LOSSES_DAY:
-
-                    log.warning(
-                        "Daily loss stop"
-                    )
-
+                    log.warning("Daily loss stop reached")
                     continue
 
-                # Signal
-
-                side = pick(
-                    df,
-                    i
-                )
+                side = pick(df, i)
 
                 if not side:
-
                     continue
 
-                key = (
+                key = str(df.ts.iloc[i]) + "_" + side
 
-                    str(df.ts.iloc[i])
-
-                    + "_"
-
-                    + side
-
-                )
-
-                if key in seen:
-
+                if key in SEEN:
                     continue
 
-                if LAST_SIGNAL is not None:
+                if time.time() - LAST_SIGNAL < MIN_SIGNAL_GAP:
+                    continue
 
-                    if (
-
-                        now - LAST_SIGNAL
-
-                    ).total_seconds() < MIN_SIGNAL_GAP:
-
-                        continue
-
-                entry = float(
-                    df.close.iloc[i]
-                )
+                entry = float(df.close.iloc[i])
 
                 sl, tp1, tp2, tp3, risk = levels(
-
-                    df,
-
-                    i,
-
-                    side,
-
-                    entry
-
+                    df, i, side, entry
                 )
 
-                OPEN.update({
+                with LOCK:
+                    OPEN.update({
+                        "side": side,
+                        "entry": entry,
+                        "sl": sl,
+                        "tp1": tp1,
+                        "tp2": tp2,
+                        "tp3": tp3,
+                        "hit": [],
+                        "since": str(df.ts.iloc[i])
+                    })
 
-                    "side": side,
-
-                    "entry": entry,
-
-                    "sl": sl,
-
-                    "tp1": tp1,
-
-                    "tp2": tp2,
-
-                    "tp3": tp3,
-
-                    "hit": [],
-
-                    "since": str(
-                        df.ts.iloc[i]
-                    )
-
-                })
+                SEEN.add(key)
+                LAST_SIGNAL = time.time()
+                SIGNALS_TODAY += 1
+                LOSS["signals"] += 1
 
                 save_state()
 
-                seen.add(
-                    key
-                )
-
-                LAST_SIGNAL = now
-
-                SIGNALS_TODAY += 1
-
-                LOSS["signals"] += 1
-
-                text = caption(
-
-                    df,
-
-                    i,
-
-                    side,
-
-                    entry
-
-                )
+                text = caption(df, i, side, entry)
 
                 try:
-
-                    pic = card(
-
-                        df,
-
-                        i,
-
-                        side,
-
-                        entry
-
-                    )
-
-                except Exception:
-
+                    pic = card(df, i, side, entry)
+                except Exception as e:
+                    log.error("Card generation: %s", e)
                     pic = None
 
                 for chat in chats:
-
                     if pic:
-
-                        photo(
-                            chat,
-                            pic,
-                            text
-                        )
-
+                        photo(chat, pic, text)
                     else:
+                        send(chat, text)
 
-                        send(
-                            chat,
-                            text
-                        )
-
-                log.info(
-                    "Signal %s",
-                    side
-                )
+                log.info("AUTO SIGNAL %s", side)
 
         except Exception as e:
-
-            log.error(
-                "AUTO ERROR: %s",
-                e
-            )
+            log.error("AUTO ERROR: %s", e)
 
         time.sleep(10)
 
 
 # ============================================================
-# COMMAND HANDLER
+# HANDLER
 # ============================================================
 
 def handle(chat, text):
-
     s = subs()
 
     if text == "/start":
-
-        s.add(
-            chat
-        )
-
-        save_subs(
-            s
-        )
+        s.add(chat)
+        save_subs(s)
 
         send(
-
             chat,
-
             f"🏆 {VERSION}\n\n"
-
             "Бот включён.\n\n"
-
             "M5 / M15 / H1\n"
-
             "BUY / SELL / WAIT\n"
-
             "Entry / SL / TP1 / TP2 / TP3\n\n"
-
             "Автоматическое сканирование.\n\n"
-
+            f"Источник: {SOURCE}\n\n"
             "⚠️ Не является гарантией прибыли."
-
         )
 
     elif text == "/stop":
+        s.discard(chat)
+        save_subs(s)
+        send(chat, "Уведомления выключены.")
 
-        s.discard(
-            chat
-        )
+    elif text in ("/signal", "📊 СИГНАЛ"):
+        check(chat)
 
-        save_subs(
-            s
-        )
-
-        send(
-            chat,
-            "Уведомления выключены."
-        )
-
-    elif text in (
-
-        "/signal",
-
-        "📊 СИГНАЛ"
-
-    ):
-
-        check(
-            chat
-        )
-
-    elif text in (
-
-        "/impulse",
-
-        "🚀 ИМПУЛЬС"
-
-    ):
-
+    elif text in ("/impulse", "🚀 ИМПУЛЬС"):
         try:
-
             df = fetch()
+            check_data(df)
+            send(chat, impulse_text(df))
+        except Exception as e:
+            send(chat, f"Ошибка импульса:\n{str(e)[:400]}")
 
-            send(
-
-                chat,
-
-                impulse_text(
-                    df
-                )
-
-            )
-
-        except Exception:
-
-            send(
-                chat,
-                "Ошибка данных."
-            )
-
-    elif text in (
-
-        "/price",
-
-        "💰 ЦЕНА"
-
-    ):
-
+    elif text in ("/price", "💰 ЦЕНА"):
         try:
-
             df = fetch()
-
-            send(
-
-                chat,
-
-                f"💰 XAU/USD ≈ {price_now(df):.2f}\n\n"
-
-                "⚠️ Цена может отличаться "
-                "от брокера."
-
-            )
-
-        except Exception:
+            i = check_data(df)
+            r = df.iloc[i]
 
             send(
                 chat,
-                "Ошибка цены."
+                f"💰 GC=F: {r.close:.2f}\n\n"
+                f"Источник: {SOURCE}\n"
+                "⚠️ Не точная котировка XAUUSD.s брокера."
             )
+        except Exception as e:
+            send(chat, f"Ошибка цены:\n{str(e)[:400]}")
 
-    elif text in (
-
-        "/status",
-
-        "📡 СТАТУС"
-
-    ):
-
+    elif text in ("/status", "📡 СТАТУС"):
         try:
-
             df = fetch()
+            i = check_data(df)
+            r = df.iloc[i]
 
-            r = df.iloc[-2]
-
-            buy, sell = scores(
-                df,
-                len(df) - 2
-            )
+            buy, sell = scores(df, i)
 
             send(
-
                 chat,
-
                 f"📡 {VERSION}\n\n"
-
-                f"Цена: {price_now(df):.2f}\n"
-
+                f"Цена GC=F: {r.close:.2f}\n"
                 f"ADX: {r.adx:.1f}\n"
-
                 f"RSI: {r.rsi:.1f}\n\n"
-
                 f"BUY: {buy}/7\n"
-
                 f"SELL: {sell}/7\n\n"
-
-                f"Открытая сделка: "
-                f"{OPEN.get('side', 'НЕТ')}"
-
+                f"Открытая сделка: {OPEN.get('side', 'НЕТ')}\n"
+                f"Источник: {SOURCE}"
             )
+        except Exception as e:
+            send(chat, f"Ошибка статуса:\n{str(e)[:400]}")
 
-        except Exception:
+    elif text in ("/news", "📰 НОВОСТИ"):
+        send(chat, news_text())
 
-            send(
-                chat,
-                "Ошибка статуса."
-            )
+    elif text in ("/trend", "🔄 ТРЕНД"):
+        try:
+            df = fetch()
+            check_data(df)
+            send(chat, trend_text(df))
+        except Exception as e:
+            send(chat, f"Ошибка тренда:\n{str(e)[:400]}")
 
-    elif text in (
+    elif text in ("/why", "❓ ПОЧЕМУ НЕТ СИГНАЛА"):
+        try:
+            df = fetch()
+            check_data(df)
+            send(chat, why_text(df))
+        except Exception as e:
+            send(chat, f"Ошибка анализа:\n{str(e)[:400]}")
 
-        "/news",
-
-        "📰 НОВОСТИ"
-
-    ):
+    elif text in ("/stats", "📈 СТАТИСТИКА"):
+        c = Counter(JOURNAL)
 
         send(
             chat,
-            news_text()
-        )
-
-    elif text in (
-
-        "/trend",
-
-        "🔄 ТРЕНД"
-
-    ):
-
-        try:
-
-            send(
-
-                chat,
-
-                trend_text(
-                    fetch()
-                )
-
-            )
-
-        except Exception:
-
-            send(
-                chat,
-                "Ошибка тренда."
-            )
-
-    elif text in (
-
-        "/why",
-
-        "❓ ПОЧЕМУ НЕТ СИГНАЛА"
-
-    ):
-
-        try:
-
-            send(
-
-                chat,
-
-                why_text(
-                    fetch()
-                )
-
-            )
-
-        except Exception:
-
-            send(
-                chat,
-                "Ошибка анализа."
-            )
-
-    elif text in (
-
-        "/stats",
-
-        "📈 СТАТИСТИКА"
-
-    ):
-
-        c = Counter(
-            JOURNAL
-        )
-
-        send(
-
-            chat,
-
             "📈 СТАТИСТИКА\n\n"
-
             f"Сигналов: {LOSS['signals']}\n"
-
             f"TP1: {c['TP1']}\n"
-
             f"TP2: {c['TP2']}\n"
-
             f"TP3: {c['TP3']}\n"
-
             f"SL: {c['SL']}\n"
-
             f"Побед: {LOSS['wins']}\n"
-
             f"Убытков: {LOSS['losses']}\n"
-
             f"Серия убытков: {LOSS['streak']}"
-
         )
 
     else:
-
         send(
-
             chat,
-
             "Команды:\n\n"
-
-            "/start\n"
-
-            "/signal\n"
-
-            "/impulse\n"
-
-            "/price\n"
-
-            "/status\n"
-
-            "/news\n"
-
-            "/trend\n"
-
-            "/why\n"
-
-            "/stats\n"
-
-            "/stop"
-
+            "/start\n/signal\n/impulse\n/price\n"
+            "/status\n/news\n/trend\n/why\n/stats\n/stop"
         )
 
 
@@ -2157,55 +1254,22 @@ def handle(chat, text):
 # ============================================================
 
 def health():
+    from http.server import BaseHTTPRequestHandler, HTTPServer
 
-    from http.server import (
-
-        BaseHTTPRequestHandler,
-
-        HTTPServer
-
-    )
-
-    class H(
-        BaseHTTPRequestHandler
-    ):
-
+    class H(BaseHTTPRequestHandler):
         def do_GET(self):
-
-            self.send_response(
-                200
-            )
-
+            self.send_response(200)
             self.end_headers()
+            self.wfile.write(b"GOLD AI PRO OK")
 
-            self.wfile.write(
-                b"OK"
-            )
-
-        def log_message(
-            self,
-            *a
-        ):
-
+        def log_message(self, *a):
             pass
 
+    port = int(os.environ.get("PORT", "10000"))
+
     HTTPServer(
-
-        (
-
-            "0.0.0.0",
-
-            int(
-                os.environ.get(
-                    "PORT",
-                    "10000"
-                )
-            )
-
-        ),
-
+        ("0.0.0.0", port),
         H
-
     ).serve_forever()
 
 
@@ -2214,116 +1278,53 @@ def health():
 # ============================================================
 
 if __name__ == "__main__":
-
     if not TOKEN:
-
-        raise SystemExit(
-            "Set BOT_TOKEN in Render Environment"
-        )
+        raise SystemExit("Set BOT_TOKEN in Render Environment")
 
     load_state()
 
     threading.Thread(
-
         target=health,
-
         daemon=True
-
     ).start()
 
     threading.Thread(
-
         target=auto,
-
         daemon=True
-
     ).start()
 
-    print(
-        VERSION + " STARTED"
-    )
+    print(VERSION + " STARTED")
 
     offset = None
 
     while True:
-
         try:
-
             r = requests.get(
-
                 API + "/getUpdates",
-
                 params={
-
                     "timeout": 30,
-
                     "offset": offset
-
                 },
-
                 timeout=40
-
             )
 
             r.raise_for_status()
-
             data = r.json()
 
-            for update in data.get(
-                "result",
-                []
-            ):
+            for update in data.get("result", []):
+                offset = update["update_id"] + 1
 
-                offset = (
-                    update["update_id"] + 1
-                )
+                message = update.get("message") or {}
 
-                message = (
-
-                    update.get(
-                        "message"
-                    )
-
-                    or {}
-
-                )
-
-                if (
-
-                    message.get(
-                        "chat"
-                    )
-
-                    and message.get(
-                        "text"
-                    )
-
-                ):
-
+                if message.get("chat") and message.get("text"):
                     try:
-
                         handle(
-
                             message["chat"]["id"],
-
                             message["text"].strip()
-
                         )
-
                     except Exception as e:
-
-                        log.error(
-                            "HANDLE ERROR: %s",
-                            e
-                        )
+                        log.error("HANDLE ERROR: %s", e)
 
         except Exception as e:
-
-            log.error(
-                "POLLING ERROR: %s",
-                e
-            )
-
-            time.sleep(
-                5
-            )
+            log.error("POLLING ERROR: %s", e)
+            time.sleep(5)
