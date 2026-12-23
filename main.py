@@ -31,7 +31,6 @@ def fetch():
                        "close": q["close"], "volume": q["volume"]}).dropna().reset_index(drop=True)
     ema = lambda s, n: s.ewm(span=n, adjust=False).mean()
     df["ema20"] = ema(df.close, 20)
-    df["ema20_slope"] = df.ema20 - df.ema20.shift(3)
     d = df.close.diff()
     up = d.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
     dn = (-d.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
@@ -59,19 +58,11 @@ def fetch():
     h["h1_ema50"] = ema(h.close, 50); h["from_h"] = h.ts + pd.Timedelta(minutes=60)
     df = pd.merge_asof(df, h[["from_h","close","h1_ema50"]].rename(columns={"close":"h1"}),
         left_on="ts", right_on="from_h", direction="backward", suffixes=("","_h"))
-    for mins, name in [(30, "m30"), (240, "h4")]:
-        x = df.set_index("ts").resample(f"{mins}min").agg(close=("close","last")).dropna().reset_index()
-        x[name+"_ema50"] = ema(x.close, 50); x["from_"+name] = x.ts + pd.Timedelta(minutes=mins)
-        df = pd.merge_asof(df, x[["from_"+name,"close",name+"_ema50"]].rename(columns={"close":name}),
-            left_on="ts", right_on="from_"+name, direction="backward", suffixes=("","_x"))
     df["local"] = df.ts.dt.tz_convert("Asia/Jerusalem")
     df["session"] = "24/5"
     for a_, b_ in BLACKOUT:
         df.loc[(df.local.dt.tz_localize(None) >= a_) &
                (df.local.dt.tz_localize(None) < b_), "session"] = ""
-    df["range_hi"] = df.high.shift(1).rolling(12).max()
-    df["range_lo"] = df.low.shift(1).rolling(12).min()
-    df["vol_avg"] = df.volume.shift(1).rolling(20).mean()
     return df
 
 def offset(df):
@@ -158,13 +149,14 @@ def card(df, i, side, entry, strategy):
     for text, col in rows:
         center(y, text, 66, col); y += 105
     center(y+20, f"ЛОТ {LOT:.2f} · РИСК ПО SL: {risk*LOT*100:.0f}", 40, cream)
-    center(H-90, "Цены под Bybit · цель TP2", 32, (150,150,150))
+    center(H-90, "Цены под Bybit · цель TP3", 32, (150,150,150))
     path = Path(__file__).with_name("signal_card.png"); img.save(path); return path
 
 def caption(df, i, side, entry, strategy):
     off = offset(df); sl, tp, risk = levels(df, i, side, entry, strategy)
+    s = 1 if side == "BUY" else -1
     return (f"{'🟢' if side=='BUY' else '🔴'} {side} XAUUSD.s · лот {LOT:.2f}\n"
-            f"Вход: {entry-off:.2f} · SL: {sl-off:.2f} · Цель TP2: {tp-off:.2f}")
+            f"Вход: {entry-off:.2f} · SL: {sl-off:.2f} · Цель TP3: {entry-off+s*3*risk:.2f}")
 
 NEWS_FEEDS = ["https://www.forexlive.com/feed/news",
     "https://feeds.marketwatch.com/marketwatch/topstories/",
@@ -237,7 +229,7 @@ def check(chat):
     except Exception:
         send(chat, "⚠️ Ошибка данных API. Сигнала нет, ждём свежие данные."); return
     if OPEN:
-        send(chat, f"📌 Открыта сделка {OPEN['side']} от {OPEN['entry']-OPEN.get('off',0):.2f}. Ждём TP2/SL."); return
+        send(chat, f"📌 Открыта сделка {OPEN['side']} от {OPEN['entry']-OPEN.get('off',0):.2f}. Ждём TP3/SL."); return
     i = len(df) - 2
     age = (pd.Timestamp.now(tz="UTC") - df.ts.iloc[i]).total_seconds() / 60
     if age > 20:
@@ -280,11 +272,11 @@ def restore_open(df):
         r = df.iloc[j]
         if (sgn == 1 and r.low <= trade["sl"]) or (sgn == -1 and r.high >= trade["sl"]):
             return
-        for name in ("tp1", "tp2"):
+        for name in ("tp1", "tp2", "tp3"):
             if name not in trade["hit"] and ((sgn == 1 and r.high >= trade[name])
                                              or (sgn == -1 and r.low <= trade[name])):
                 trade["hit"].append(name)
-                if name == "tp2": return
+                if name == "tp3": return
     OPEN.update(trade); save_state()
     print("Restored open trade:", side, entry, "hit:", trade["hit"])
 
@@ -292,6 +284,7 @@ def tp_card(title, side, price, entry):
     from PIL import Image, ImageDraw, ImageFont
     assets = Path(__file__).with_name("assets")
     if "СТОП" in title: src = assets / "IMG-20261221-WA6115.jpg"
+    elif "ТРЕТИЙ" in title: src = assets / "IMG-20261221-WA2169.jpg"
     elif "ВТОРОЙ" in title: src = assets / "IMG-20261221-WA7383.jpg"
     else: src = assets / "IMG-20261221-WA3370.jpg"
     img = Image.new("RGB",(1080,1600),(0,0,0))
@@ -320,16 +313,16 @@ def tp_card(title, side, price, entry):
 def check_tp(chats):
     if not OPEN: return
     df = fetch(); sgn = 1 if OPEN["side"]=="BUY" else -1
-    titles = {"tp1":"ПЕРВЫЙ ТЕЙК · ДЕРЖИМ ДО TP2","tp2":"ВТОРОЙ ТЕЙК ДОСТИГНУТ"}
+    titles = {"tp1":"ПЕРВЫЙ ТЕЙК · ДЕРЖИМ ДО TP3","tp2":"ВТОРОЙ ТЕЙК · ДЕРЖИМ ДО TP3","tp3":"ТРЕТИЙ ТЕЙК ДОСТИГНУТ"}
     since = OPEN.get("since")
     bars = df[df.ts > since].iloc[:-1] if since else df.iloc[-13:-1]
     events, done = [], False
     for _, r in bars.iterrows():
         if done: break
-        for name in ("tp1","tp2"):
+        for name in ("tp1","tp2","tp3"):
             if name not in OPEN["hit"] and ((sgn==1 and r.high>=OPEN[name]) or (sgn==-1 and r.low<=OPEN[name])):
                 OPEN["hit"].append(name); JOURNAL.append(name.upper()); LOSS["streak"] = 0
-                events.append((titles[name], OPEN[name])); done = name == "tp2"
+                events.append((titles[name], OPEN[name])); done = name == "tp3"
         if not done and ((sgn==1 and r.low<=OPEN["sl"]) or (sgn==-1 and r.high>=OPEN["sl"])):
             events.append(("СТОП-ЛОСС", OPEN["sl"])); done = True
             JOURNAL.append("SL"); LOSS["streak"] += 1
@@ -403,7 +396,7 @@ def handle(chat, text):
     s = subs()
     if text == "/start":
         s.add(chat); SUBS.write_text(json.dumps(sorted(s)))
-        send(chat, "🏆 GOLD AI PRO 26.0 включён.\nЧастые сигналы картинками, цель TP2.")
+        send(chat, "🏆 GOLD AI PRO 26.0 включён.\nЧастые сигналы картинками, цель TP3.")
     elif text == "/stop":
         s.discard(chat); SUBS.write_text(json.dumps(sorted(s))); send(chat, "Выключено.")
     elif text in ("/signal", "📊 СИГНАЛ"): check(chat)
@@ -422,7 +415,7 @@ def handle(chat, text):
     elif text in ("/stats", "📈 СТАТИСТИКА"):
         from collections import Counter
         c = Counter(JOURNAL)
-        send(chat, f"📈 СТАТИСТИКА С ЗАПУСКА\nTP1: {c['TP1']} · TP2: {c['TP2']}\n"
+        send(chat, f"📈 СТАТИСТИКА С ЗАПУСКА\nTP1: {c['TP1']} · TP2: {c['TP2']} · TP3: {c['TP3']}\n"
                    f"Стопов: {c['SL']} · По времени: {c['TIME']}\n"
                    f"Серия убытков: {LOSS['streak']}")
     else: send(chat, "Команды: /signal /impulse /price /status /news /trend /why /stats /stop")
