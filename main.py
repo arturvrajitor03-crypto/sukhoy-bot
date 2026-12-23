@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # ============================================================
-# GOLD AI PRO SUPER 28.1
+# GOLD AI PRO SUPER 28.2
 # FREE TELEGRAM GOLD ANALYZER
 # BUY / SELL / WAIT
 # M5 + M15 + H1
 # Entry / SL / TP1 / TP2 / TP3
 # Auto scan / News / Trend / Impulse / Statistics
-# Telegram channel auto-posting added
+# Channel publishing + channel diagnostics
 # ============================================================
 
 import os
@@ -28,7 +28,7 @@ import pandas as pd
 # CONFIG
 # ============================================================
 
-VERSION = "GOLD AI PRO SUPER 28.1"
+VERSION = "GOLD AI PRO SUPER 28.2"
 
 TOKEN = (
     os.environ.get("BOT_TOKEN")
@@ -38,9 +38,6 @@ TOKEN = (
 )
 
 API = f"https://api.telegram.org/bot{TOKEN}"
-
-# Channel username, e.g. @my_gold_signals, or numeric private channel ID e.g. -1001234567890
-CHANNEL_ID = (os.environ.get("CHANNEL_ID") or "").strip()
 
 LOT = float(os.environ.get("LOT", "0.01"))
 
@@ -58,6 +55,19 @@ ATR_TP2 = 2.0
 ATR_TP3 = 3.0
 
 MAX_DATA_AGE = 15
+
+# Channel username or numeric ID.
+# Render Environment CHANNEL_ID can override this.
+CHANNEL_ID = (
+    os.environ.get("CHANNEL_ID")
+    or os.environ.get("TELEGRAM_CHANNEL_ID")
+    or "@suhoy_xauusd"
+).strip()
+
+# Optional: set CHANNEL_TEST_ON_START=1 in Render to post a startup test.
+CHANNEL_TEST_ON_START = (
+    os.environ.get("CHANNEL_TEST_ON_START", "1").strip() == "1"
+)
 
 BASE = Path(__file__).resolve().parent
 SUBS = BASE / "subs.json"
@@ -113,6 +123,7 @@ LAST_SIGNAL = 0
 SEEN = set()
 
 LOCK = threading.RLock()
+CHANNEL_LOCK = threading.RLock()
 
 logging.basicConfig(
     level=logging.INFO,
@@ -149,7 +160,7 @@ def send(chat, text):
             reply_markup=KEYS
         )
     except Exception as e:
-        log.error("Telegram send: %s", e)
+        log.error("Telegram send to %s: %s", chat, e)
 
 
 def photo(chat, path, caption):
@@ -167,69 +178,102 @@ def photo(chat, path, caption):
             )
             r.raise_for_status()
 
-            if not r.json().get("ok"):
+            data = r.json()
+            if not data.get("ok"):
                 raise RuntimeError(r.text)
 
     except Exception as e:
-        log.error("Photo send: %s", e)
+        log.error("Photo send to %s: %s", chat, e)
         send(chat, caption)
 
 
-# Channel posts use NO reply keyboard: Telegram channels do not support
-# the normal reply keyboard attached to private bot chats.
-def channel_send(text):
+def channel_send(text, path=None):
+    """
+    Send one message/photo to configured Telegram channel.
+    Logs Telegram's full response/error to Render Logs.
+    Does not attach reply keyboard to channel posts.
+    """
     if not CHANNEL_ID:
-        return
+        log.error("CHANNEL SEND SKIPPED: CHANNEL_ID empty")
+        return False
 
-    try:
-        tg(
-            "sendMessage",
-            chat_id=CHANNEL_ID,
-            text=text
-        )
-        log.info("Channel text posted")
-    except Exception as e:
-        log.error("CHANNEL SEND ERROR: %s", e)
+    with CHANNEL_LOCK:
+        try:
+            if path and Path(str(path)).exists():
+                with open(path, "rb") as f:
+                    r = requests.post(
+                        API + "/sendPhoto",
+                        data={
+                            "chat_id": CHANNEL_ID,
+                            "caption": text
+                        },
+                        files={"photo": f},
+                        timeout=60
+                    )
+            else:
+                r = requests.post(
+                    API + "/sendMessage",
+                    json={
+                        "chat_id": CHANNEL_ID,
+                        "text": text
+                    },
+                    timeout=40
+                )
 
-
-def channel_photo(path, caption):
-    if not CHANNEL_ID:
-        return
-
-    try:
-        with open(path, "rb") as f:
-            r = requests.post(
-                API + "/sendPhoto",
-                data={
-                    "chat_id": CHANNEL_ID,
-                    "caption": caption
-                },
-                files={"photo": f},
-                timeout=60
+            log.info(
+                "CHANNEL TELEGRAM RESPONSE code=%s body=%s",
+                r.status_code,
+                r.text[:1200]
             )
+
             r.raise_for_status()
-
             data = r.json()
+
             if not data.get("ok"):
-                raise RuntimeError(str(data))
+                log.error("CHANNEL TELEGRAM API ERROR: %s", data)
+                return False
 
-        log.info("Channel photo posted")
+            log.info("CHANNEL POST SUCCESS: %s", CHANNEL_ID)
+            return True
 
-    except Exception as e:
-        log.error("CHANNEL PHOTO ERROR: %s", e)
-        channel_send(caption)
+        except Exception as e:
+            log.exception("CHANNEL SEND ERROR to %s: %s", CHANNEL_ID, e)
+            return False
 
 
-def post_signal_to_channel(text, pic=None):
-    """Post signal card/text to configured Telegram channel."""
+def channel_test():
     if not CHANNEL_ID:
-        log.warning("CHANNEL_ID is empty; channel posting disabled")
-        return
+        log.error("CHANNEL TEST FAILED: CHANNEL_ID empty")
+        return False
 
-    if pic and Path(pic).exists():
-        channel_photo(pic, text)
+    message = (
+        f"🟢 {VERSION}\n\n"
+        "Тест публикации в канал.\n"
+        "Если это сообщение появилось, бот имеет право публиковать посты.\n\n"
+        f"Канал: {CHANNEL_ID}\n"
+        f"Время: {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}"
+    )
+
+    ok = channel_send(message)
+    if ok:
+        log.info("CHANNEL TEST OK")
     else:
-        channel_send(text)
+        log.error("CHANNEL TEST FAILED; check bot admin/post permission and channel ID")
+    return ok
+
+
+def send_signal_to_chat_and_channel(chats, text, pic=None):
+    """
+    Publish signal to existing subscribers and also to channel.
+    Channel is sent once separately, not added to subs.json.
+    """
+    for chat in chats:
+        if pic:
+            photo(chat, pic, text)
+        else:
+            send(chat, text)
+
+    channel_send(text, pic)
 
 
 def subs():
@@ -901,6 +945,7 @@ def why_text(df):
 
 # ============================================================
 # SIGNAL CHECK
+# Manual signal request sends result to requester and channel.
 # ============================================================
 
 def check(chat):
@@ -911,7 +956,12 @@ def check(chat):
         side = pick(df, i)
 
         if not side:
-            send(chat, why_text(df))
+            text = why_text(df)
+            send(chat, text)
+            channel_send(
+                "📊 РУЧНОЙ ЗАПРОС СИГНАЛА\n\n"
+                + text
+            )
             return
 
         entry = float(df.close.iloc[i])
@@ -919,21 +969,18 @@ def check(chat):
         text = caption(df, i, side, entry)
         pic = card(df, i, side, entry)
 
-        # Send requested signal to user chat
         photo(chat, pic, text)
-
-        # Also publish this BUY/SELL signal in the channel
-        post_signal_to_channel(text, pic)
+        channel_send(text, pic)
 
     except Exception as e:
         log.error("Signal error: %s", e)
 
-        send(
-            chat,
+        text = (
             "⚠️ ОШИБКА ДАННЫХ\n\n"
             f"Причина: {str(e)[:500]}\n\n"
             "Сигнала нет."
         )
+        send(chat, text)
 
 
 # ============================================================
@@ -979,6 +1026,7 @@ def impulse_text(df):
 # TP MONITOR
 # Conservative candle handling:
 # if SL and TP touch in the same candle, SL is counted first.
+# TP/SL events go to subscribers and channel.
 # ============================================================
 
 def check_tp(chats):
@@ -1057,7 +1105,6 @@ def check_tp(chats):
             for chat in chats:
                 send(chat, text)
 
-            # Also publish TP/SL monitor updates to the channel
             channel_send(text)
 
         if done:
@@ -1114,7 +1161,7 @@ def auto():
                     try:
                         chats.add(int(env_chat))
                     except Exception:
-                        pass
+                        chats.add(env_chat)
 
                 if OPEN:
                     check_tp(chats)
@@ -1182,15 +1229,7 @@ def auto():
                     log.error("Card generation: %s", e)
                     pic = None
 
-                # Send to all bot subscribers
-                for chat in chats:
-                    if pic:
-                        photo(chat, pic, text)
-                    else:
-                        send(chat, text)
-
-                # NEW: send every automatic BUY/SELL signal to channel too
-                post_signal_to_channel(text, pic)
+                send_signal_to_chat_and_channel(chats, text, pic)
 
                 log.info("AUTO SIGNAL %s", side)
 
@@ -1271,8 +1310,8 @@ def handle(chat, text):
                 f"BUY: {buy}/7\n"
                 f"SELL: {sell}/7\n\n"
                 f"Открытая сделка: {OPEN.get('side', 'НЕТ')}\n"
-                f"Источник: {SOURCE}\n"
-                f"Канал: {'ВКЛЮЧЁН' if CHANNEL_ID else 'НЕ НАСТРОЕН'}"
+                f"Источник: {SOURCE}\n\n"
+                f"Канал: {CHANNEL_ID}"
             )
         except Exception as e:
             send(chat, f"Ошибка статуса:\n{str(e)[:400]}")
@@ -1312,12 +1351,21 @@ def handle(chat, text):
             f"Серия убытков: {LOSS['streak']}"
         )
 
+    elif text in ("/channel_test", "📢 ТЕСТ КАНАЛА"):
+        ok = channel_test()
+        send(
+            chat,
+            "✅ Тест публикации выполнен."
+            if ok else
+            "❌ Тест не прошёл. Открой Render Logs и найди CHANNEL SEND ERROR."
+        )
+
     else:
         send(
             chat,
             "Команды:\n\n"
             "/start\n/signal\n/impulse\n/price\n"
-            "/status\n/news\n/trend\n/why\n/stats\n/stop"
+            "/status\n/news\n/trend\n/why\n/stats\n/stop\n/channel_test"
         )
 
 
@@ -1353,11 +1401,6 @@ if __name__ == "__main__":
     if not TOKEN:
         raise SystemExit("Set BOT_TOKEN in Render Environment")
 
-    if CHANNEL_ID:
-        log.info("Channel posting enabled: %s", CHANNEL_ID)
-    else:
-        log.warning("CHANNEL_ID not set; channel posting disabled")
-
     load_state()
 
     threading.Thread(
@@ -1365,12 +1408,20 @@ if __name__ == "__main__":
         daemon=True
     ).start()
 
+    # Single auto-scanner thread in this process.
     threading.Thread(
         target=auto,
         daemon=True
     ).start()
 
     print(VERSION + " STARTED")
+    print("CHANNEL_ID =", CHANNEL_ID)
+
+    if CHANNEL_TEST_ON_START:
+        threading.Thread(
+            target=channel_test,
+            daemon=True
+        ).start()
 
     offset = None
 
