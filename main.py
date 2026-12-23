@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # ============================================================
-# GOLD AI PRO SUPER 28.2
+# GOLD AI PRO SUPER 28.3
 # FREE TELEGRAM GOLD ANALYZER
 # BUY / SELL / WAIT
 # M5 + M15 + H1
@@ -28,7 +28,7 @@ import pandas as pd
 # CONFIG
 # ============================================================
 
-VERSION = "GOLD AI PRO SUPER 28.2"
+VERSION = "GOLD AI PRO SUPER 28.3"
 
 TOKEN = (
     os.environ.get("BOT_TOKEN")
@@ -46,8 +46,8 @@ MIN_SIGNAL_GAP = 1800
 MAX_SIGNALS_DAY = 5
 MAX_LOSSES_DAY = 3
 
-MIN_ADX = 22
-MIN_SCORE = 5
+MIN_ADX = 16
+MIN_SCORE = 4
 
 ATR_SL = 1.5
 ATR_TP1 = 1.0
@@ -660,11 +660,11 @@ def pick(df, i):
     buy, sell = scores(df, i)
 
     if buy >= MIN_SCORE and buy > sell:
-        if 52 <= r.rsi <= 72:
+        if 50 <= r.rsi <= 75:
             return "BUY"
 
     if sell >= MIN_SCORE and sell > buy:
-        if 28 <= r.rsi <= 48:
+        if 25 <= r.rsi <= 50:
             return "SELL"
 
     return None
@@ -924,10 +924,16 @@ def why_text(df):
         reasons.append("ADX ниже минимума")
 
     if buy < MIN_SCORE and sell < MIN_SCORE:
-        reasons.append("Недостаточно подтверждений")
+        reasons.append(f"Недостаточно подтверждений: нужно {MIN_SCORE}, BUY={buy}, SELL={sell}")
 
     if buy == sell:
         reasons.append("Нет преимущества направления")
+
+    if buy >= MIN_SCORE and buy > sell and not (50 <= r.rsi <= 75):
+        reasons.append(f"BUY заблокирован фильтром RSI ({r.rsi:.1f}; допустимо 50–75)")
+
+    if sell >= MIN_SCORE and sell > buy and not (25 <= r.rsi <= 50):
+        reasons.append(f"SELL заблокирован фильтром RSI ({r.rsi:.1f}; допустимо 25–50)")
 
     if not reasons:
         reasons.append("Нет чистого входа")
@@ -1186,6 +1192,24 @@ def auto():
                 side = pick(df, i)
 
                 if not side:
+                    r = df.iloc[i]
+                    buy, sell = scores(df, i)
+                    reasons = []
+                    if float(r.adx) < MIN_ADX:
+                        reasons.append(f"ADX {float(r.adx):.1f}<{MIN_ADX}")
+                    if max(buy, sell) < MIN_SCORE:
+                        reasons.append(f"score BUY={buy}/7 SELL={sell}/7; need {MIN_SCORE}")
+                    if buy > sell and not (50 <= float(r.rsi) <= 75):
+                        reasons.append(f"BUY RSI filter {float(r.rsi):.1f} not in 50-75")
+                    if sell > buy and not (25 <= float(r.rsi) <= 50):
+                        reasons.append(f"SELL RSI filter {float(r.rsi):.1f} not in 25-50")
+                    if buy == sell:
+                        reasons.append("scores tied / no direction")
+                    log.info(
+                        "NO SIGNAL | close=%.2f ADX=%.1f RSI=%.1f BUY=%s SELL=%s | %s",
+                        float(r.close), float(r.adx), float(r.rsi), buy, sell,
+                        "; ".join(reasons) or "no valid setup"
+                    )
                     continue
 
                 key = str(df.ts.iloc[i]) + "_" + side
@@ -1257,7 +1281,8 @@ def handle(chat, text):
             "M5 / M15 / H1\n"
             "BUY / SELL / WAIT\n"
             "Entry / SL / TP1 / TP2 / TP3\n\n"
-            "Автоматическое сканирование.\n\n"
+            "Автоматическое сканирование каждые 60 секунд.\n"
+            "Фильтры сигналов 28.3 смягчены; причины WAIT пишутся в Render Logs.\n\n"
             f"Источник: {SOURCE}\n\n"
             "⚠️ Не является гарантией прибыли."
         )
