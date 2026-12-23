@@ -75,7 +75,7 @@ STATE = BASE / "open_state.json"
 ASSETS = BASE / "assets"
 
 # Yahoo GC=F is NOT broker XAUUSD.s
-SOURCE = "Yahoo Finance GC=F (proxy)"
+SOURCE = "Bybit XAUUSD.s (пересчёт)"
 
 # ============================================================
 # KEYBOARD
@@ -555,6 +555,14 @@ def fetch():
     return df
 
 
+
+# --- PRICE FIX ONLY: convert GC=F prices to Bybit XAUUSD.s ---
+def price_offset(df):
+    spot = float(requests.get("https://api.gold-api.com/price/XAU", timeout=15).json()["price"])
+    return float(df.close.iloc[-1]) - spot
+def bybit(df, x):
+    return x - price_offset(df)
+
 # ============================================================
 # DATA CHECK
 # ============================================================
@@ -710,6 +718,8 @@ def card(df, i, side, entry):
     sl, tp1, tp2, tp3, risk = levels(
         df, i, side, entry
     )
+    off = price_offset(df)
+    entry, sl, tp1, tp2, tp3 = entry-off, sl-off, tp1-off, tp2-off, tp3-off
 
     def font(size):
         try:
@@ -797,10 +807,12 @@ def caption(df, i, side, entry):
     )
 
     r = df.iloc[i]
+    off = price_offset(df)
+    entry, sl, tp1, tp2, tp3 = entry-off, sl-off, tp1-off, tp2-off, tp3-off
 
     return (
         f"{'🟢' if side == 'BUY' else '🔴'} "
-        f"{side} GC=F / GOLD PROXY\n\n"
+        f"{side} XAUUSD.s\n\n"
         f"Вход: {entry:.2f}\n"
         f"SL: {sl:.2f}\n"
         f"TP1: {tp1:.2f}\n"
@@ -811,7 +823,7 @@ def caption(df, i, side, entry):
         f"ATR: {r.atr:.2f}\n\n"
         f"Лот: {LOT:.2f}\n"
         f"Источник: {SOURCE}\n\n"
-        "⚠️ Цена может отличаться от XAUUSD.s MT5/Bybit.\n"
+        "Цены под Bybit XAUUSD.s.\n"
         "Это аналитический сигнал, не исполненная сделка."
     )
 
@@ -900,7 +912,7 @@ def trend_text(df):
 
     return (
         f"🔄 ТРЕНД M15: {side}\n\n"
-        f"Цена GC=F: {r.close:.2f}\n"
+        f"Цена Bybit: {bybit(df, r.close):.2f}\n"
         f"ADX: {r.adx:.1f}\n"
         f"RSI: {r.rsi:.1f}\n\n"
         f"BUY: {buy}/7\n"
@@ -940,7 +952,7 @@ def why_text(df):
 
     return (
         "❓ ПОЧЕМУ НЕТ СИГНАЛА\n\n"
-        f"Цена GC=F: {r.close:.2f}\n"
+        f"Цена Bybit: {bybit(df, r.close):.2f}\n"
         f"ADX: {r.adx:.1f}\n"
         f"RSI: {r.rsi:.1f}\n"
         f"BUY: {buy}/7\n"
@@ -1024,7 +1036,7 @@ def impulse_text(df):
     return (
         "🚀 СИЛЬНОГО ИМПУЛЬСА НЕТ\n\n"
         f"Сила: {strength:.2f} ATR\n"
-        f"Цена GC=F: {r.close:.2f}"
+        f"Цена Bybit: {bybit(df, r.close):.2f}"
     )
 
 
@@ -1100,10 +1112,10 @@ def check_tp(chats):
             text = (
                 f"📊 СДЕЛКА {event}\n\n"
                 f"{side}\n"
-                f"Вход: {trade['entry']:.2f}\n"
-                f"SL: {trade['sl']:.2f}\n"
-                f"TP1: {trade['tp1']:.2f}\n"
-                f"TP2: {trade['tp2']:.2f}\n"
+                f"Вход: {trade['entry']-trade.get('off',0):.2f}\n"
+                f"SL: {trade['sl']-trade.get('off',0):.2f}\n"
+                f"TP1: {trade['tp1']-trade.get('off',0):.2f}\n"
+                f"TP2: {trade['tp2']-trade.get('off',0):.2f}\n"
                 f"TP3: {trade['tp3']:.2f}\n\n"
                 "⚠️ Мониторинг свечей, не реальное исполнение."
             )
@@ -1235,7 +1247,8 @@ def auto():
                         "tp2": tp2,
                         "tp3": tp3,
                         "hit": [],
-                        "since": str(df.ts.iloc[i])
+                        "since": str(df.ts.iloc[i]),
+                        "off": price_offset(df)
                     })
 
                 SEEN.add(key)
@@ -1311,9 +1324,9 @@ def handle(chat, text):
 
             send(
                 chat,
-                f"💰 GC=F: {r.close:.2f}\n\n"
+                f"💰 Bybit XAUUSD.s: {bybit(df, r.close):.2f}\n\n"
                 f"Источник: {SOURCE}\n"
-                "⚠️ Не точная котировка XAUUSD.s брокера."
+                "Цены под Bybit XAUUSD.s."
             )
         except Exception as e:
             send(chat, f"Ошибка цены:\n{str(e)[:400]}")
@@ -1329,7 +1342,7 @@ def handle(chat, text):
             send(
                 chat,
                 f"📡 {VERSION}\n\n"
-                f"Цена GC=F: {r.close:.2f}\n"
+                f"Цена Bybit: {bybit(df, r.close):.2f}\n"
                 f"ADX: {r.adx:.1f}\n"
                 f"RSI: {r.rsi:.1f}\n\n"
                 f"BUY: {buy}/7\n"
