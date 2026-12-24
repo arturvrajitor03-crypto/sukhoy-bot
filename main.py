@@ -54,7 +54,7 @@ ATR_TP1 = 1.0
 ATR_TP2 = 2.0
 ATR_TP3 = 3.0
 
-MAX_DATA_AGE = 15
+MAX_DATA_AGE = 35
 
 # Channel username or numeric ID.
 # Render Environment CHANNEL_ID can override this.
@@ -1483,6 +1483,21 @@ def health():
     ).serve_forever()
 
 
+
+# --- KEEP ALIVE ONLY: ping own Render URL so the free service does not sleep ---
+def keep_alive():
+    url = (os.environ.get("RENDER_EXTERNAL_URL") or "").strip()
+    if not url:
+        log.warning("KEEP ALIVE off: RENDER_EXTERNAL_URL is empty")
+        return
+    while True:
+        time.sleep(600)
+        try:
+            requests.get(url, timeout=30)
+            log.info("KEEP ALIVE ping ok")
+        except Exception as e:
+            log.warning("KEEP ALIVE ping failed: %s", e)
+
 # ============================================================
 # MAIN
 # ============================================================
@@ -1501,6 +1516,11 @@ if __name__ == "__main__":
     # Single auto-scanner thread in this process.
     threading.Thread(
         target=auto,
+        daemon=True
+    ).start()
+
+    threading.Thread(
+        target=keep_alive,
         daemon=True
     ).start()
 
