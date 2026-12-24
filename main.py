@@ -338,45 +338,54 @@ def load_state():
 # ============================================================
 
 def fetch():
-    url = (
-        "https://query1.finance.yahoo.com/"
-        "v8/finance/chart/GC%3DF"
-    )
-
-    params = {
-        "interval": "5m",
-        "range": "5d"
-    }
-
-    r = requests.get(
-        url,
-        params=params,
-        headers={"User-Agent": "Mozilla/5.0"},
-        timeout=30
-    )
-
-    r.raise_for_status()
-    data = r.json()
-
-    result = data["chart"]["result"][0]
-    q = result["indicators"]["quote"][0]
-
-    df = pd.DataFrame({
-        "ts": pd.to_datetime(
-            result["timestamp"],
-            unit="s",
-            utc=True
-        ),
-        "open": q["open"],
-        "high": q["high"],
-        "low": q["low"],
-        "close": q["close"],
-        "volume": q.get("volume")
-    })
-
-    df = df.dropna(
-        subset=["open", "high", "low", "close"]
-    ).reset_index(drop=True)
+    # --- DATA FIX ONLY: if Yahoo GC=F is frozen, use Binance PAXG 5m candles ---
+    df = None
+    try:
+        url = (
+            "https://query1.finance.yahoo.com/"
+            "v8/finance/chart/GC%3DF"
+        )
+        r = requests.get(
+            url,
+            params={"interval": "5m", "range": "5d"},
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=30
+        )
+        r.raise_for_status()
+        data = r.json()
+        result = data["chart"]["result"][0]
+        q = result["indicators"]["quote"][0]
+        cand = pd.DataFrame({
+            "ts": pd.to_datetime(result["timestamp"], unit="s", utc=True),
+            "open": q["open"],
+            "high": q["high"],
+            "low": q["low"],
+            "close": q["close"],
+            "volume": q.get("volume")
+        }).dropna(subset=["open", "high", "low", "close"]).reset_index(drop=True)
+        age = (pd.Timestamp.now(tz="UTC") - cand.ts.iloc[-2]).total_seconds() / 60
+        if age <= 20:
+            df = cand
+        else:
+            log.warning("Yahoo GC=F frozen %.1f min, switching to Binance PAXG", age)
+    except Exception as e:
+        log.warning("Yahoo fetch failed, switching to Binance PAXG: %s", e)
+    if df is None:
+        r = requests.get(
+            "https://data-api.binance.vision/api/v3/klines",
+            params={"symbol": "PAXGUSDT", "interval": "5m", "limit": 1000},
+            timeout=30
+        )
+        r.raise_for_status()
+        rows = r.json()
+        df = pd.DataFrame({
+            "ts": pd.to_datetime([x[0] for x in rows], unit="ms", utc=True),
+            "open": [float(x[1]) for x in rows],
+            "high": [float(x[2]) for x in rows],
+            "low": [float(x[3]) for x in rows],
+            "close": [float(x[4]) for x in rows],
+            "volume": [float(x[5]) for x in rows]
+        }).reset_index(drop=True)
 
     if len(df) < 200:
         raise RuntimeError("Недостаточно свечей")
