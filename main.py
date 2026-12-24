@@ -828,6 +828,48 @@ def caption(df, i, side, entry):
     )
 
 
+
+# --- PICTURES ONLY: TP1/TP2/TP3/SL cards with Artur's images ---
+EVENT_ART = {
+    "TP1": ("IMG-20261221-WA3370.jpg", "ПЕРВЫЙ ТЕЙК ДОСТИГНУТ"),
+    "TP2": ("IMG-20261221-WA7383.jpg", "ВТОРОЙ ТЕЙК ДОСТИГНУТ"),
+    "TP3": ("IMG-20261221-WA2169.jpg", "ТРЕТИЙ ТЕЙК ДОСТИГНУТ"),
+    "SL": ("IMG-20261221-WA6115.jpg", "СТОП-ЛОСС"),
+}
+
+def event_card(event, side, price, entry):
+    from PIL import Image, ImageDraw, ImageFont
+    name, title = EVENT_ART[event]
+    src = ASSETS / name
+    img = Image.new("RGB", (1080, 1600), (0, 0, 0))
+    if src.exists():
+        a = Image.open(src).convert("RGB")
+        if a.size == (1080, 1600):
+            a = a.crop((0, 0, 1080, 1080))
+        a.thumbnail((1080, 1080))
+        img.paste(a, ((1080 - a.width) // 2, 0))
+    d = ImageDraw.Draw(img)
+    def font(size):
+        try:
+            return ImageFont.truetype(
+                "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf", size)
+        except Exception:
+            return ImageFont.load_default()
+    def center(y, text, size, fill):
+        d.text((540, y), text, font=font(size), fill=fill, anchor="mm",
+               stroke_width=3, stroke_fill=(0, 0, 0))
+    words = title.split()
+    if len(words) >= 3:
+        center(1180, " ".join(words[:2]), 92, (212, 175, 55))
+        center(1295, " ".join(words[2:]), 92, (212, 175, 55))
+    else:
+        center(1230, title, 110, (255, 80, 80))
+    center(1430, f"{side} · {price:.2f}", 84, (212, 175, 55))
+    center(1530, f"Вход был: {entry:.2f}", 48, (245, 230, 190))
+    path = BASE / "event_card.png"
+    img.save(path)
+    return path
+
 # ============================================================
 # NEWS
 # ============================================================
@@ -1116,14 +1158,24 @@ def check_tp(chats):
                 f"SL: {trade['sl']-trade.get('off',0):.2f}\n"
                 f"TP1: {trade['tp1']-trade.get('off',0):.2f}\n"
                 f"TP2: {trade['tp2']-trade.get('off',0):.2f}\n"
-                f"TP3: {trade['tp3']:.2f}\n\n"
+                f"TP3: {trade['tp3']-trade.get('off',0):.2f}\n\n"
                 "⚠️ Мониторинг свечей, не реальное исполнение."
             )
 
+            off = trade.get("off", 0)
+            level = trade["sl"] if event == "SL" else trade[event.lower()]
+            try:
+                pic = event_card(event, side, level - off, trade["entry"] - off)
+            except Exception as e:
+                log.error("Event card: %s", e)
+                pic = None
             for chat in chats:
-                send(chat, text)
+                if pic:
+                    photo(chat, pic, text)
+                else:
+                    send(chat, text)
 
-            channel_send(text)
+            channel_send(text, pic)
 
         if done:
             result = events[-1] if events else "UNKNOWN"
